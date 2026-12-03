@@ -5,6 +5,7 @@
     python src\\backend\\app.py
 """
 import csv
+import re
 import os
 import asyncio
 import sys
@@ -24,6 +25,7 @@ from fastapi import FastAPI  # noqa: E402
 
 import day03_scanner as sc  # noqa: E402
 import funding as fd  # noqa: E402
+import lp  # noqa: E402
 from config import LOG_DIR  # noqa: E402
 
 PORT = int(os.getenv("DASH_BACKEND_PORT", "8105"))   # 端口在 .env 配置，避开 ARB 下其他程序
@@ -47,6 +49,14 @@ FUND = {
                "fill_modes": {k: v["label"] for k, v in fd.FILL_MODES.items()},
                "default_fill_mode": fd.DEFAULT_FILL_MODE},
 }
+
+LP_INTERVAL_SEC = 600         # LP 数据每 10 分钟一轮：GeckoTerminal 免费版限流，宁可慢
+LP_PAGES = 2                  # 每条链取前 2 页（约 40 个池）
+LP_SIGMA_TOP = 40             # 每条链最多对 N 个池取日线算波动率；且只取 TVL≥LP_SIGMA_MIN_TVL 的池
+LP_SIGMA_MIN_TVL = 500_000
+LP_LOCK = threading.Lock()
+LP = {"rows": [], "rounds": 0, "last_at": None, "pulse": deque(maxlen=30),
+      "per_net": {}, "funding_bases": 0}
 
 LOCK = threading.Lock()
 STOP = threading.Event()
@@ -199,10 +209,124 @@ def funding_loop():
     except Exception as e:  # noqa: BLE001
         print(f"[资金费率] 线程异常退出：{type(e).__name__}: {e}")
 
+def _funding_apr_by_base():
+    """从资金费率榜取"每个币做空永续的年化"。多家取中位数（比取最高保守），并忽略默认基准费率。"""
+    with FUND_LOCK:
+        board = list(FUND["board"])
+    out = {}
+    for b in board:
+        vals = sorted(v["apr"] for v in b["venues"].values() if not v["is_default"])
+        if vals:
+            m = len(vals) // 2
+            out[b["base"]] = vals[m] if len(vals) % 2 else (vals[m - 1] + vals[m]) / 2
+    return out
+
+
+def _save_lp_snapshot(rows, per_net, secs, err=""):
+    """每轮 LP 采集后落盘一份，方便事后核对和排错（不进 git）。"""
+    try:
+        import json
+        from config import DATA_DIR
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        path = DATA_DIR / f"lp_{datetime.now().strftime('%Y%m%d')}.json"
+        keep = ["network", "name", "dex", "fee_pct", "tvl", "age_days", "vol_h24", "apr_h1", "apr_h6", "apr_h24",
+                "sigma", "il_apr", "hedge_apr", "hedge_note", "net_unhedged", "net_hedged",
+                "net_range_cap", "flags", "reliable"]
+        rec = {"t": datetime.now().strftime("%H:%M:%S"), "secs": round(secs, 1), "per_net": per_net, "error": err,
+               "n": len(rows), "rows": [{k: r.get(k) for k in keep} for r in rows[:80]]}
+        old = []
+        if path.exists():
+            try:
+                old = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                old = []
+        old.append(rec)
+        path.write_text(json.dumps(old[-12:], ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e:  # noqa: BLE001
+        print(f"[LP] 快照写入失败：{type(e).__name__}: {e}")
+
+
+def lp_loop():
+    """LP 采集（分阶段发布，进度可见）：
+    ① 每取完一条链的池子列表，立刻发布，页面马上有表格（波动率先空着）；
+    ② 再按成交额从高到低，逐个池子补波动率，补一个更新一个；
+    ③ 任何一步失败都只影响那一个池子，并写进"数据脉搏"。"""
+    time.sleep(20)     # 先让资金费率那条线跑出第一轮，LP 才有对冲数据可用
+
+    def pulse(msg, n=None):
+        now = datetime.now().strftime("%H:%M:%S")
+        with LP_LOCK:
+            LP["pulse"].appendleft({"t": now, "n": n if n is not None else len(LP["rows"]), "secs": round(time.time() - t0, 1), "note": msg})
+        print(f"[LP] {msg}")
+
+    def publish(rows_raw):
+        fund = _funding_apr_by_base()
+        out = [lp.truth_row(p, fund) for p in rows_raw if p.get("gross_apr") is not None]
+        with LP_LOCK:
+            if out:
+                LP["rows"] = out
+            LP["last_at"] = datetime.now().strftime("%H:%M:%S")
+            LP["funding_bases"] = len(fund)
+        return out
+
+    while not STOP.is_set():
+        t0 = time.time()
+        raw, per_net = [], {}
+        try:
+            # ① 列表：一条链一条链取，取到就发布
+            have = {(p["network"], p["address"]): p for p in LP.get("raw", [])}   # 上一轮已取到的池，沿用（含波动率）
+            for net in lp.NETWORKS:
+                only = LP.get("failed_pages", {}).get(net)                       # 上一轮失败的页，这轮只补它们
+                pools, note = lp.fetch_pools(net, pages=LP_PAGES, only_pages=only)
+                m = re.search(r"FAILED:([\d,]+)", note)
+                LP.setdefault("failed_pages", {})[net] = [int(x) for x in m.group(1).split(",")] if m else None
+                for p in pools:
+                    old_p = have.get((p["network"], p["address"]))
+                    if old_p and old_p.get("sigma") is not None:
+                        p["sigma"] = old_p["sigma"]                              # 波动率变化慢，沿用旧值，省请求
+                    have[(p["network"], p["address"])] = p
+                per_net[net] = {"n": sum(1 for k in have if k[0] == net), "note": note}
+                pulse(f"{net} 列表：本轮取到 {len(pools)} 个，累计 {per_net[net]['n']} 个（{note[:80]}）", None)
+            raw = list(have.values())
+            LP["raw"] = raw
+            if raw:
+                publish(raw)
+            with LP_LOCK:
+                LP["per_net"] = per_net
+            # ② 波动率：按成交额从高到低逐个补
+            todo = []
+            for net in lp.NETWORKS:
+                ps = sorted([p for p in raw if p["network"] == net], key=lambda p: p.get("vol_h24") or 0, reverse=True)
+                todo += [p for p in ps if (p.get('tvl') or 0) >= LP_SIGMA_MIN_TVL][:LP_SIGMA_TOP]
+            ok = 0
+            for k, p in enumerate(todo, 1):
+                if STOP.is_set():
+                    break
+                if p.get("sigma") is not None:
+                    ok += 1
+                    continue
+                sg, note = lp.fetch_sigma(p["network"], p["address"])
+                p["sigma"] = sg
+                ok += sg is not None
+                if k % 4 == 0 or k == len(todo):          # 每 4 个池刷新一次页面与脉搏，别太碎
+                    publish(raw)
+                    pulse(f"波动率 {k}/{len(todo)}，成功 {ok}（最近一次：{note}）")
+            publish(raw)
+            with LP_LOCK:
+                LP["rounds"] += 1
+            pulse(f"第 {LP['rounds']} 轮完成：{len(LP['rows'])} 个池，波动率 {ok}/{len(todo)}")
+            _save_lp_snapshot(LP["rows"], per_net, time.time() - t0)
+        except Exception as e:  # noqa: BLE001
+            pulse(f"异常 {type(e).__name__}: {str(e)[:80]}")
+            _save_lp_snapshot(list(LP["rows"]), per_net, time.time() - t0, err=f"{type(e).__name__}: {str(e)[:200]}")
+        STOP.wait(LP_INTERVAL_SEC)
+
+
 @asynccontextmanager
 async def lifespan(app):
     threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=funding_loop, daemon=True).start()
+    threading.Thread(target=lp_loop, daemon=True).start()
     yield
     STOP.set()
 
@@ -270,6 +394,23 @@ def api_funding(min_venues: int = 1, only_positive: bool = False):
 def api_funding_history(base: str = "BTC"):
     with FUND_LOCK:
         return list(FUND["history"].get(base, []))
+
+
+@app.get("/api/lp")
+def api_lp(network: str = "", min_tvl: float = 0.0):
+    """LP 收益真相：每个池子一行，毛年化 / 无常损失估算 / 对冲收支 / 净年化 / 区间放大与出界概率。"""
+    with LP_LOCK:
+        rows = list(LP["rows"])
+        meta = {"rounds": LP["rounds"], "last_at": LP["last_at"], "pulse": list(LP["pulse"]),
+                "per_net": LP["per_net"], "funding_bases": LP["funding_bases"],
+                "interval_sec": LP_INTERVAL_SEC}
+    if network:
+        rows = [r for r in rows if r["network"] == network]
+    rows = [r for r in rows if (r.get("tvl") or 0) >= min_tvl]
+    for r in rows:
+        r["ranges"] = lp.range_table(r.get("sigma"), days=7)
+    rows.sort(key=lambda r: r.get("gross_apr") or 0, reverse=True)
+    return {"meta": meta, "rows": rows}
 
 
 if __name__ == "__main__":
