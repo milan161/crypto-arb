@@ -140,8 +140,8 @@ const columns = computed(() => {
             h('span', {
               style: Object.assign(
                 v.is_default
-                  ? { color: '#8a8a8a', textDecoration: 'line-through' }
-                  : { color: v.apr > 0 ? '#63e2b7' : v.apr < 0 ? '#e88080' : '#aaa' },
+                  ? { color: '#8a8f87', textDecoration: 'line-through' }
+                  : { color: v.apr > 0 ? '#1d6a4f' : v.apr < 0 ? '#b4402f' : '#6b7d70' },
                 v.age_sec > 0 ? { opacity: 0.55, fontStyle: 'italic' } : {},
               ),
             }, text + (v.is_default ? ' 默认' : '') + (unknown ? ' ⚠' : '') + ageText(v.age_sec)),
@@ -166,7 +166,7 @@ const columns = computed(() => {
         const net = netOf(r)
         if (net === null) {
           return h(NTooltip, {}, {
-            trigger: () => h('span', { style: { color: '#888', cursor: 'help' } }, '不可做期现'),
+            trigger: () => h('span', { style: { color: '#6b7d70', cursor: 'help' } }, '不可做期现'),
             default: () => r.carry_reason || '-',
           })
         }
@@ -206,7 +206,7 @@ const rowProps = (r) => ({
 const fmt = (v) => (typeof v === 'number' ? v.toFixed(2) + '%' : v)
 const chartOption = computed(() => ({
   tooltip: { trigger: 'axis', valueFormatter: fmt },
-  legend: { data: exchanges.value, textStyle: { color: '#ccc' } },
+  legend: { data: exchanges.value, textStyle: { color: '#4c6354' } },
   grid: { left: 60, right: 20, top: 40, bottom: 30 },
   xAxis: { type: 'category', data: history.value.map((p) => p.t) },
   yAxis: { type: 'value', axisLabel: { formatter: (v) => v.toFixed(1) + '%' } },

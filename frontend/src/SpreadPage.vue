@@ -78,7 +78,7 @@ const runMinutes = computed(() => {
 const fmt = (v) => (typeof v === 'number' ? v.toFixed(4) + '%' : v)
 const chartOption = computed(() => ({
   tooltip: { trigger: 'axis', valueFormatter: fmt },
-  legend: { data: ['毛价差', '净价差'], textStyle: { color: '#ccc' } },
+  legend: { data: ['毛价差', '净价差'], textStyle: { color: '#4c6354' } },
   grid: { left: 70, right: 20, top: 40, bottom: 30 },
   xAxis: { type: 'category', data: history.value.map((p) => p.t) },
   yAxis: { type: 'value', axisLabel: { formatter: (v) => v.toFixed(3) + '%' } },

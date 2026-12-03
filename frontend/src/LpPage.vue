@@ -266,7 +266,7 @@ const lastAt = computed(() => (data.value ? data.value.meta.last_at : null))
 
 <style scoped>
 .lp { --bg: #f1ebe0; --paper: #f8f4eb; --ink: #14301f; --ink2: #4c6354; --line: #d9d0bd; --green: #1d6a4f; --lime: #b7e35a; --amber: #c9791f; --red: #b4402f; --chip: #e7dfcc;
-  background: var(--bg); color: var(--ink); padding: 26px 30px 50px; border-radius: 14px; font-size: 14px; line-height: 1.5; }
+  color: var(--ink); padding: 8px 0 30px; font-size: 14px; line-height: 1.5; }
 .serif { font-family: 'Noto Serif SC', 'Songti SC', Georgia, serif; }
 .head { display: flex; justify-content: space-between; gap: 30px; align-items: flex-end; margin-bottom: 14px; }
 h1 { font-size: 32px; line-height: 1.15; margin: 0 0 6px; letter-spacing: 0.5px; color: var(--ink); }

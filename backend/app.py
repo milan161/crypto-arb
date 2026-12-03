@@ -413,6 +413,18 @@ def api_lp(network: str = "", min_tvl: float = 0.0):
     return {"meta": meta, "rows": rows}
 
 
+@app.get("/api/pulse")
+def api_pulse():
+    """外壳用的轻量状态：各条数据线最近一次更新时间。不带任何明细，几十字节。"""
+    with FUND_LOCK:
+        f = {"last_at": FUND["last_at"], "rounds": FUND["rounds"]}
+    with LP_LOCK:
+        l = {"last_at": LP["last_at"], "rounds": LP["rounds"], "n": len(LP["rows"])}
+    with LOCK:
+        s = {"last_at": STATE["last_round_at"], "rounds": STATE["rounds"]}
+    return {"funding": f, "lp": l, "spread": s}
+
+
 if __name__ == "__main__":
     print(f"crypto-arb 后端启动：http://127.0.0.1:{PORT}  （关闭此窗口即停止）")
     uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")

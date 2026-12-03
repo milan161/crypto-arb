@@ -2,7 +2,7 @@
 
 路径约定（与 D:\\Study\\ARB\\README.md 一致）：
     SRC_ROOT  = 含 backend/ core/ frontend/ 的目录（本地 = src/，ARM = 程序根）
-    PROJ_ROOT = 含 data/ logs/ docs/ .env 的目录（本地 = src 的父目录）
+    PROJ_ROOT = 含 data/ logs/ docs_private/ .env 的目录（本地 = src 的父目录）；公开笔记在 src/docs/
 data / logs 一律用 PROJ_ROOT 拼，不要写死成 src/data。
 """
 import os
