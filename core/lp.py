@@ -336,3 +336,69 @@ def range_table(sigma_annual, days=7):
     """给右侧面板用：各区间宽度的放大倍数 + 持有 days 天的出界概率。"""
     return [{"label": lab, "half_width": w, "amp": range_amplification(w),
              "exit_prob": exit_probability(w, sigma_annual, days)} for lab, w in RANGE_CHOICES]
+
+# ---------------------------------------------------------------- 日线回放用：取"波动币美元价"+每日成交额
+def fetch_daily_for_sim(network, address, vol_symbol_hint=None, limit=30):
+    """返回 (days, 说明)。days = [{'t','close','volume'}...] 时间正序，close 为"波动币的美元价"。
+    GeckoTerminal 日线默认给 base 币的价格；如果 base 是稳定币（价格≈1），要改取 quote 币。
+    自检：close 的中位数在 0.97～1.03 之间，视为拿到了稳定币价，换 token=quote 再取一次；仍不对就报错。"""
+    def _get(token):
+        j, note = _get_json(f"{GT_BASE}/networks/{network}/pools/{address}/ohlcv/day",
+                            params={"limit": limit, "token": token})
+        if not j:
+            return None, note
+        try:
+            lst = j["data"]["attributes"]["ohlcv_list"]       # [ts, o, h, l, c, v]，时间倒序
+        except (KeyError, TypeError):
+            return None, "OHLCV 格式不符"
+        days = [{"t": x[0], "close": float(x[4]), "volume": float(x[5])} for x in reversed(lst) if x[4]]
+        return days, "ok"
+
+    def _median(vals):
+        v = sorted(vals); return v[len(v) // 2] if v else None
+
+    days, note = _get("base")
+    if not days:
+        return None, f"取日线失败：{note}"
+    med = _median([d["close"] for d in days])
+    if med is not None and 0.97 <= med <= 1.03:                # 拿到的是稳定币价格
+        days2, note2 = _get("quote")
+        if not days2:
+            return None, f"base 是稳定币价，改取 quote 失败：{note2}"
+        med2 = _median([d["close"] for d in days2])
+        if med2 is not None and 0.97 <= med2 <= 1.03:
+            return None, "两个方向的价格都≈1：这是稳定币对，没有波动币可对冲"
+        days = days2
+    return days, "ok"
+
+def fetch_daily_dual(network, address, limit=30):
+    """双波动币池：返回 (days_a, days_b, 说明)。days_a = token=base（A 的美元价）、days_b = token=quote（B 的美元价）。
+    已用 ETH/WBTC、cbBTC/WETH 实测确认：两个方向各自返回该币的美元价（不是池子比价）。
+    自检：两条的日期必须一一对应；任一条的中位数在 0.97～1.03（≈稳定币）就报错——这不是双波动币池。"""
+    def _one(token):
+        j, note = _get_json(f"{GT_BASE}/networks/{network}/pools/{address}/ohlcv/day",
+                            params={"limit": limit, "token": token})
+        if not j:
+            return None, note
+        try:
+            lst = j["data"]["attributes"]["ohlcv_list"]
+        except (KeyError, TypeError):
+            return None, "OHLCV 格式不符"
+        return [{"t": x[0], "close": float(x[4]), "volume": float(x[5])} for x in reversed(lst) if x[4]], "ok"
+    a, na = _one("base")
+    if not a:
+        return None, None, f"取 base 日线失败：{na}"
+    b, nb = _one("quote")
+    if not b:
+        return None, None, f"取 quote 日线失败：{nb}"
+    ta = {d["t"]: d for d in a}; tb = {d["t"]: d for d in b}
+    common = sorted(set(ta) & set(tb))
+    if len(common) < 14:
+        return None, None, f"两个方向日期对不上（共同天数 {len(common)}）"
+    a2 = [ta[t] for t in common]; b2 = [tb[t] for t in common]
+    med = lambda v: sorted(v)[len(v) // 2]
+    for nm, arr in (("base", a2), ("quote", b2)):
+        m = med([d["close"] for d in arr])
+        if 0.97 <= m <= 1.03:
+            return None, None, f"{nm} 方向价格≈1：这个池子有稳定币，不是双波动币"
+    return a2, b2, "ok"

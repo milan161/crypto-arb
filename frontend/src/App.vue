@@ -7,10 +7,12 @@ import { NConfigProvider, NGlobalStyle } from 'naive-ui'
 import SpreadPage from './SpreadPage.vue'
 import FundingPage from './FundingPage.vue'
 import LpPage from './LpPage.vue'
+import MechanismPage from './MechanismPage.vue'
 
 const tab = ref('lp')
 const NAV = [
   { key: 'lp', label: 'LP 收益真相', hint: '池子手续费 − 无常损失 + 对冲' },
+  { key: 'mech', label: 'LP 加对冲', hint: '同样的波动，方向不同结果怎么变' },
   { key: 'funding', label: '资金费率', hint: '期现 / 跨所，扣成本后的净年化' },
   { key: 'spread', label: '跨所价差', hint: '第一周：现货搬砖为什么不行' },
 ]
@@ -77,6 +79,7 @@ onBeforeUnmount(() => clearInterval(timer))
         </div>
         <div class="pane">
           <LpPage v-if="tab === 'lp'" />
+          <MechanismPage v-else-if="tab === 'mech'" />
           <FundingPage v-else-if="tab === 'funding'" />
           <SpreadPage v-else />
         </div>
