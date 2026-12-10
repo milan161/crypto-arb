@@ -1,0 +1,14 @@
+# ARM（Ubuntu aarch64）用的精简依赖：只列代码真正 import 的第三方包，版本与本机一致。
+# 与 requirements.txt 的区别：去掉 winloop（Windows 专用）、coincurve（需编译，ccxt 的可选依赖，我们不用签名）、
+# numpy / pandas（代码里没有 import）。其余传递依赖由 pip 自动解析。
+#
+# 2026-12-10 实测修正：ARM 是 Ubuntu 22.04 / Python 3.10.12。
+# fastapi 0.165.0 与 starlette 1.10.0 都要求 Python >=3.11，本机 3.11.9 能装、ARM 装不上。
+# 不改系统 Python（LOF 同机生产），改用 3.10 可用的最高版本 0.162.5；
+# 后端只用到 FastAPI 的路由 / middleware / lifespan / StaticFiles 等稳定 API，已在本机单独验证过 import。
+ccxt==4.5.93
+fastapi==0.162.5
+uvicorn==0.54.0
+requests==2.34.2
+python-dotenv==1.2.4
+aiohttp==3.14.5
