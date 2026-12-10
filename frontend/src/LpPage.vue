@@ -1,4 +1,5 @@
 <script setup>
+import { apiUrl, poll } from './api.js'
 // LP 收益真相：dfarm 的信息结构（导航卡片 → 筛选 → 列表 + 右侧联动面板）
 // + Yield Atlas 的暖米色调与"数据脉搏" + 我们自己的"毛收益 vs 扣风险后"对比
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
@@ -25,15 +26,15 @@ const KINDS = [
 
 async function load() {
   try {
-    data.value = await fetch('/api/lp').then((x) => x.json())
+    data.value = await fetch(apiUrl('/api/lp')).then((x) => x.json())
     error.value = ''
   } catch (e) {
     error.value = '连不上后端，请确认 “crypto-arb Backend” 窗口还在运行'
   }
 }
-let timer
-onMounted(() => { load(); timer = setInterval(load, 15000) })
-onBeforeUnmount(() => clearInterval(timer))
+let stopPoll
+onMounted(() => { stopPoll = poll(load, { dev: 15000, prod: 60000 }) })
+onBeforeUnmount(() => stopPoll && stopPoll())
 
 const pct = (v, d = 1) => (v === null || v === undefined ? '—' : (v * 100).toFixed(d) + '%')
 const money = (v) => {

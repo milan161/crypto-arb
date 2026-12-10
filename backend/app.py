@@ -21,15 +21,26 @@ SRC_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SRC_ROOT / "core"))
 
 import uvicorn  # noqa: E402
-from fastapi import FastAPI  # noqa: E402
+from fastapi import FastAPI, Request  # noqa: E402
+from fastapi.staticfiles import StaticFiles  # noqa: E402
+from fastapi.responses import FileResponse  # noqa: E402
 
 import day03_scanner as sc  # noqa: E402
 import funding as fd  # noqa: E402
 import lp  # noqa: E402
 import lp_sim  # noqa: E402
+import basis_sim  # noqa: E402
 from config import LOG_DIR  # noqa: E402
 
-PORT = int(os.getenv("DASH_BACKEND_PORT", "8105"))   # 端口在 .env 配置，避开 ARB 下其他程序
+PORT = int(os.getenv("DASH_BACKEND_PORT", "8105"))   # 端口在 .env 配置，避开 ARB 下其他程序；ARM 上用 8106（8105 被宽基资金跟踪占用）
+# 部署到 https://域名/crypto/ 时：DASH_BASE_PATH=/crypto。nginx 反代 location /crypto/ 时已去掉前缀（proxy_pass 末尾带 /），
+# 所以后端内部路由不变；这里只用来告诉静态页"自己挂在哪"。本机开发保持空。
+BASE_PATH = os.getenv("DASH_BASE_PATH", "").rstrip("/")
+SERVE_DIST = os.getenv("DASH_SERVE_DIST", "") == "1"      # ARM 上设为 1：由本后端提供前端构建产物 dist
+# 价差扫描线程（第一周的"现货跨所搬砖"）会独占一整套 ccxt 实例（约 220MB）。结论早已确定（净价差恒为负），
+# 线上不需要它：线上（DASH_SERVE_DIST=1）默认不启动，本机默认开启；需要时可用 DASH_ENABLE_SCAN=1/0 强制。
+ENABLE_SCAN = os.getenv("DASH_ENABLE_SCAN", "0" if SERVE_DIST else "1") != "0"
+DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 HISTORY_LEN = 720    # 每个交易对保留最近 720 轮（约 3 小时）
 FUNDING_INTERVAL_SEC = 120   # 资金费率每 2 分钟拉一轮（费率按小时/4h/8h 才变，不需要更快）
 FUNDING_HISTORY_LEN = 720    # 每个币保留最近 720 个采样点（约 24 小时）
@@ -364,6 +375,203 @@ def _lp_progress(msg):
         pass
 
 
+FUND_HIST = {}          # {(ex, base): {"at": 时间戳, "rows": [...], "note": str}}
+
+
+def _funding_history_job():
+    """后台线程：取 okx / gate / bitget 的 ETH、BTC 过去 30 天资金费率历史，落盘 data/funding_history.json。
+    每 6 小时刷新一次。失败只记原因，不影响别的。供 LP 加对冲页的回放使用。"""
+    import json
+    from config import DATA_DIR
+    time.sleep(40)
+    while not STOP.is_set():
+        out = {}
+        for ex_id in ("okx", "bitget", "gate"):
+            for base in ("ETH", "BTC"):
+                rows, note = fd.fetch_funding_history_sync(ex_id, base, days=30)
+                FUND_HIST[(ex_id, base)] = {"at": time.time(), "rows": rows, "note": note}
+                if rows:
+                    daily = fd.daily_funding_apr(rows)
+                    out[f"{ex_id}|{base}"] = {"n": len(rows), "interval_h": rows[0]["interval_h"],
+                                              "first": rows[0]["t"], "last": rows[-1]["t"], "daily_apr": daily,
+                                              "mean_apr": (sum(daily.values()) / len(daily)) if daily else None,
+                                              "pos_days": sum(1 for v in daily.values() if v > 0), "days": len(daily)}
+                else:
+                    out[f"{ex_id}|{base}"] = {"error": note}
+                print(f"[资金费率历史] {ex_id} {base}: {note if not rows else str(len(rows)) + ' 条'}")
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            (DATA_DIR / "funding_history.json").write_text(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "data": out}, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception as e:  # noqa: BLE001
+            print(f"[资金费率历史] 落盘失败：{type(e).__name__}: {e}")
+        if not FUND_HIST.get("_selftest_basis"):
+            FUND_HIST["_selftest_basis"] = True
+            time.sleep(5)
+            try:
+                _basis_selftest()
+            except Exception as e:  # noqa: BLE001
+                print(f"[期现] 自检异常：{type(e).__name__}: {e}")
+        STOP.wait(6 * 3600)
+
+
+def _prefetch_job():
+    """后台预取：把页面会用到的日线提前取好放进缓存。这是公网请求"只读缓存"的另一半。
+    · 期现：okx/bitget/gate × BTC/ETH（6 组），每 6 小时刷新
+    · LP：TVL 最大的若干个池（单币池取 1 份日线，双币池取 2 份），每 6 小时刷新
+    取数之间留间隔（GeckoTerminal 有限流）；失败就保留旧缓存，下一轮再试。"""
+    time.sleep(60)
+    while not STOP.is_set():
+        t0 = time.time(); n_ok = n_fail = 0
+        for ex_id in ("okx", "bitget", "gate"):
+            for base in ("BTC", "ETH"):
+                try:
+                    c = _basis_load(ex_id, base, fetch=True)
+                    if c and c.get("spot") and c.get("perp"): n_ok += 1
+                    else: n_fail += 1
+                except Exception as e:  # noqa: BLE001
+                    n_fail += 1; print(f"[预取] 期现 {ex_id} {base} 异常：{type(e).__name__}: {e}")
+        with LP_LOCK:
+            rows = [r for r in LP["rows"] if (r.get("tvl") or 0) >= 3e6 and "tokenized_stock" not in (r.get("flags") or [])
+                    and "suspicious" not in (r.get("flags") or []) and "dynamic_fee" not in (r.get("flags") or [])
+                    and len(r.get("vol_assets") or []) >= 1]
+        rows.sort(key=lambda r: -(r.get("tvl") or 0))
+        for r in rows[:14]:
+            if STOP.is_set(): break
+            key = (r["network"], r["address"]); now = time.time()
+            va = r.get("vol_assets") or []
+            try:
+                if len(va) == 2 and va[0] != va[1]:
+                    c = LP_DUAL_CACHE.get(key)
+                    if c and c.get("a") and now - c["at"] < LP_CASE_TTL: continue
+                    a, b, note = lp.fetch_daily_dual(r["network"], r["address"])
+                    if a or not c or not c.get("a"):
+                        LP_DUAL_CACHE[key] = {"at": now, "a": a, "b": b, "note": note}
+                    n_ok += 1 if a else 0; n_fail += 0 if a else 1
+                elif len(va) == 1:
+                    c = LP_CASE_CACHE.get(key)
+                    if c and c.get("days") and now - c["at"] < LP_CASE_TTL: continue
+                    days, note = lp.fetch_daily_for_sim(r["network"], r["address"])
+                    if days or not c or not c.get("days"):
+                        LP_CASE_CACHE[key] = {"at": now, "days": days, "note": note}
+                    n_ok += 1 if days else 0; n_fail += 0 if days else 1
+            except Exception as e:  # noqa: BLE001
+                n_fail += 1; print(f"[预取] LP {r['name']} 异常：{type(e).__name__}: {e}")
+        _lp_progress(f"预取完成：成功 {n_ok} 失败 {n_fail}，耗时 {time.time() - t0:.0f}s；期现缓存 {len(BASIS_CACHE)} 组，LP 单币 {len(LP_CASE_CACHE)}、双币 {len(LP_DUAL_CACHE)}")
+        if not LP.get("deploy_selftest_done"):
+            LP["deploy_selftest_done"] = True
+            try:
+                _deploy_selftest()
+            except Exception as e:  # noqa: BLE001
+                print(f"[部署自检] 异常：{type(e).__name__}: {e}")
+        if not LP.get("readonly_selftest_done"):
+            LP["readonly_selftest_done"] = True
+            try:
+                _readonly_selftest()
+            except Exception as e:  # noqa: BLE001
+                print(f"[自检] 只读缓存自检异常：{type(e).__name__}: {e}")
+        STOP.wait(30 * 60)          # 每 30 分钟检查一次，未过期的会跳过
+
+
+def _readonly_selftest():
+    """预取完成后自检：并发 50 个请求打"期现"与"LP 机制"接口，证明公网请求只读缓存、不联网、不卡。
+    做法：给 requests.get 与 ccxt 的取数函数计数（猴子补丁，只在自检期间），请求前后对比。结果写 data/readonly_selftest.json。"""
+    import json, concurrent.futures as cf
+    from config import DATA_DIR
+    import requests as _rq
+    calls = {"requests": 0, "ccxt_daily": 0}
+    orig_get, orig_ohlcv, orig_hist = _rq.get, fd.fetch_daily_ohlcv_sync, fd.fetch_funding_history_sync
+    def cnt_get(*a, **k): calls["requests"] += 1; return orig_get(*a, **k)
+    def cnt_ohlcv(*a, **k): calls["ccxt_daily"] += 1; return orig_ohlcv(*a, **k)
+    _rq.get = cnt_get; fd.fetch_daily_ohlcv_sync = cnt_ohlcv
+    out = {"tests": []}
+    try:
+        with LP_LOCK:
+            rows = list(LP["rows"])
+        pool = next((r for r in sorted(rows, key=lambda r: -(r.get("tvl") or 0)) if (r.get("vol_assets") or []) and (r["network"], r["address"]) in (set(LP_CASE_CACHE) | set(LP_DUAL_CACHE))), None)
+        cold = next((r for r in rows if 1e6 <= (r.get("tvl") or 0) < 3e6 and len(r.get("vol_assets") or []) == 1
+                     and (r["network"], r["address"]) not in LP_CASE_CACHE and "tokenized_stock" not in (r.get("flags") or [])), None)
+        jobs = [("basis okx BTC", lambda: api_basis("okx", "BTC")), ("basis gate ETH", lambda: api_basis("gate", "ETH"))]
+        if pool: jobs.append((f"mechanism 热池 {pool['name']}", lambda: api_lp_mechanism(pool["network"], pool["address"])))
+        if cold: jobs.append((f"mechanism 冷池 {cold['name']}（没预取）", lambda: api_lp_mechanism(cold["network"], cold["address"])))
+        for name, fn_ in jobs:
+            t0 = time.time(); before = dict(calls)
+            with cf.ThreadPoolExecutor(max_workers=50) as ex:
+                res = list(ex.map(lambda _: fn_(), range(50)))
+            dt = time.time() - t0
+            oks = sum(1 for r in res if r.get("ok")); prep = sum(1 for r in res if r.get("preparing"))
+            out["tests"].append({"name": name, "requests": 50, "secs": round(dt, 2), "ok": oks, "preparing": prep,
+                                 "other": 50 - oks - prep, "new_network_calls": {k: calls[k] - before[k] for k in calls}})
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        _rq.get = orig_get; fd.fetch_daily_ohlcv_sync = orig_ohlcv
+    out["total_network_calls_during_test"] = calls
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    (DATA_DIR / "readonly_selftest.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    print("[自检] 只读缓存并发自检完成，见 data/readonly_selftest.json")
+
+
+def _deploy_selftest():
+    """部署自检：在本进程里临时起一个 uvicorn 线程（仅 127.0.0.1:18106，跑完即关），挂上 dist，用标准库 http.client 发请求。
+    不依赖 httpx/TestClient，不占用正式端口。检查：index 脚本路径带 /crypto/、静态文件可取、API 可用、全部 no-store、
+    目录穿越与源码/.env/data 不泄露。结果写 data/deploy_selftest.json。"""
+    import json, socket, http.client
+    from config import DATA_DIR
+    out = {"checks": []}
+    def add(name, ok, detail=""):
+        out["checks"].append({"name": name, "ok": bool(ok), "detail": str(detail)[:200]})
+    port = 18106
+    server = None
+    try:
+        if not DIST_DIR.exists():
+            add("dist 存在", False, f"{DIST_DIR} 不存在"); raise RuntimeError("no dist")
+        from fastapi import FastAPI as _F
+        tmp = _F()
+        tmp.router.routes.extend([r for r in app.router.routes if getattr(r, "path", "") != "/" or True])
+        @tmp.middleware("http")
+        async def _ns(request: Request, call_next):
+            resp = await call_next(request); resp.headers["Cache-Control"] = "no-store"; return resp
+        tmp.mount("/", StaticFiles(directory=str(DIST_DIR), html=True), name="dist_tmp")
+        cfg = uvicorn.Config(tmp, host="127.0.0.1", port=port, log_level="error")
+        server = uvicorn.Server(cfg)
+        th = threading.Thread(target=server.run, daemon=True); th.start()
+        for _ in range(50):
+            time.sleep(0.2)
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.5).close(); break
+            except OSError:
+                pass
+        def get(path):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            c.request("GET", path); r = c.getresponse(); body = r.read()
+            hdr = {k.lower(): v for k, v in r.getheaders()}; c.close()
+            return r.status, hdr, body
+        st, hd, body = get("/"); txt = body.decode("utf-8", "ignore")
+        add("GET / 返回 200 且是 index.html", st == 200 and 'id="app"' in txt, f"{st} {len(body)}B")
+        add("index.html 脚本路径带 /crypto/", "/crypto/assets/" in txt, re.findall(r'src="([^"]+)"', txt))
+        add("/ 响应头 no-store", hd.get("cache-control") == "no-store", hd.get("cache-control"))
+        js = re.findall(r'src="/crypto(/assets/[^"]+)"', txt)
+        if js:
+            st2, hd2, b2 = get(js[0]); add("去前缀后 /assets/*.js 可取", st2 == 200 and len(b2) > 100000, f"{st2} {len(b2)}B")
+            add("静态文件 no-store", hd2.get("cache-control") == "no-store", hd2.get("cache-control"))
+        st3, hd3, b3 = get("/api/pulse"); add("/api/pulse 返回 JSON", st3 == 200 and b"funding" in b3, f"{st3} {len(b3)}B")
+        add("API 响应 no-store", hd3.get("cache-control") == "no-store", hd3.get("cache-control"))
+        for path in ("/../app.py", "/..%2fapp.py", "/assets/../../backend/app.py", "/.env", "/app.py", "/core/lp.py", "/data/funding_history.json", "/backend/app.py"):
+            s, h, b = get(path); body_txt = b.decode("utf-8", "ignore")
+            leaked = s == 200 and ("def " in body_txt or "HTTPS_PROXY" in body_txt or "daily_apr" in body_txt) and 'id="app"' not in body_txt
+            add(f"不泄露 {path}", not leaked, f"{s} {len(b)}B")
+        s4, h4, b4 = get("/api/basis?exchange=okx&base=SOL"); add("非开放币被拒", b'"ok":false' in b4.replace(b" ", b""), b4[:80])
+        s5, h5, b5 = get("/api/basis?exchange=okx&base=BTC"); add("期现 okx BTC 可用", s5 == 200 and b'"ok":true' in b5.replace(b" ", b""), f"{s5} {len(b5)}B")
+    except Exception as e:  # noqa: BLE001
+        if str(e) != "no dist": out["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        if server is not None:
+            server.should_exit = True
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    (DATA_DIR / "deploy_selftest.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"[部署自检] 完成：{sum(1 for x in out['checks'] if x['ok'])}/{len(out['checks'])} 通过，见 data/deploy_selftest.json")
+
+
 def lp_loop():
     """LP 采集（分阶段发布，进度可见）：
     ① 每取完一条链的池子列表，立刻发布，页面马上有表格（波动率先空着）；
@@ -483,9 +691,12 @@ def _restart_watchdog():
 
 @asynccontextmanager
 async def lifespan(app):
-    threading.Thread(target=scan_loop, daemon=True).start()
+    if ENABLE_SCAN:
+        threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=funding_loop, daemon=True).start()
     threading.Thread(target=lp_loop, daemon=True).start()
+    threading.Thread(target=_funding_history_job, daemon=True).start()
+    threading.Thread(target=_prefetch_job, daemon=True).start()
     threading.Thread(target=_restart_watchdog, daemon=True).start()
     yield
     STOP.set()
@@ -494,10 +705,19 @@ async def lifespan(app):
 app = FastAPI(title="crypto-arb dashboard", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def _no_store(request: Request, call_next):
+    """所有响应一律 no-store。对齐 ARM 安全文档 §20.3：这套站点的防盗判据依赖"页面加载一定回源"，不能被缓存。"""
+    resp = await call_next(request)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.get("/api/status")
 def status():
     with LOCK:
         return {
+            "scan_enabled": ENABLE_SCAN,
             "started_at": STATE["started_at"],
             "rounds": STATE["rounds"],
             "last_round_at": STATE["last_round_at"],
@@ -589,51 +809,30 @@ LP_CASE_CACHE = {}      # (network, address) -> {"at": 时间戳, "days": [...],
 LP_CASE_TTL = 6 * 3600
 
 
-@app.get("/api/lp_case")
-def api_lp_case(network: str, address: str, notional: float = 10000.0, half_width: float = 0.5,
-                hedge: bool = True, funding_apr: float = 0.0):
-    """LP（可选永续对冲）纸面交易：用过去 30 天日线回放。
-    funding_apr：做空永续的年化收益（小数，正=收钱），回放没有历史费率，用这个常数；页面必须写明。"""
-    with LP_LOCK:
-        row = next((r for r in LP["rows"] if r["network"] == network and r["address"] == address), None)
-    if row is None:
-        return {"ok": False, "error": "这个池子不在当前列表里（可能还没采到，或已被淘汰）"}
-    if (row.get("tvl") or 0) < 1e6:
-        return {"ok": False, "error": "池子 TVL 不足 $1M：不做回放（小池的日线成交额噪声太大，结果没有意义）"}
-    key = (network, address)
-    now = time.time()
-    c = LP_CASE_CACHE.get(key)
-    if not c or now - c["at"] > LP_CASE_TTL:
-        days, note = lp.fetch_daily_for_sim(network, address)
-        LP_CASE_CACHE[key] = c = {"at": now, "days": days, "note": note}
-    days = c["days"]
-    if not days:
-        return {"ok": False, "error": c["note"]}
-    if len(days) < 7:
-        return {"ok": False, "error": f"只取到 {len(days)} 天日线，太少，不回放（新池子？）"}
-    try:
-        res = lp_sim.replay(days, notional=notional, half_width=half_width, fee_pct=row.get("fee_pct") or 0.3,
-                            tvl_usd=row.get("tvl"), funding_daily=funding_apr / 365.0, hedge=hedge)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"回放出错：{type(e).__name__}: {e}"}
-    rows = res["rows"]
-    last = rows[-1]
-    return {
-        "ok": True, "pool": {"name": row["name"], "dex": row.get("dex"), "network": network, "tvl": row.get("tvl"),
-                             "fee_pct": row.get("fee_pct")},
-        "params": res["params"], "days": len(rows),
-        "rows": rows,
-        "summary": {"pnl": last["pnl"], "pnl_pct": last["pnl"] / notional, "vs_hold": last["vs_hold"],
-                    "fees": last["fees"], "funding": last["funding"], "perp_pnl": last["perp_pnl"],
-                    "hedge_cost": last["hedge_cost"], "days_in_range": sum(1 for r in rows if r["in_range"]),
-                    "apr_pnl": last["pnl"] / notional * 365.0 / max(1, len(rows) - 1)},
-        "caveats": [
-            "手续费用 池子 TVL 近似我们的流动性占比，没有区间内总流动性数据，窄区间会高估；这里默认 ±50% 宽区间",
-            "日线收盘价、一天只调一次对冲，没有日内波动、滑点和 gas",
-            f"资金费率用常数 {funding_apr*100:.1f}% 年化（回放没有历史费率）",
-            "过去 30 天的结果不代表未来",
-        ],
-    }
+def _funding_series_for(base, day_ts_list):
+    """为回放的每一天给出这个币的"做空日资金费率（小数/天）"：三家逐日年化取中位数 ÷ 365。
+    day_ts_list：日线的时间戳（秒，UTC 当天 0 点）。取不到的日子给 None，回放会退回常数。
+    返回 (序列, 说明, 逐日年化列表)。"""
+    from datetime import datetime, timezone
+    per_ex = []
+    for ex_id in ("okx", "bitget", "gate"):
+        h = FUND_HIST.get((ex_id, base))
+        if h and h.get("rows"):
+            per_ex.append(fd.daily_funding_apr(h["rows"]))
+    if not per_ex:
+        return None, f"没有 {base} 的历史资金费率（后台任务可能还没跑完）", None
+    series, apr_list = [], []
+    for ts in day_ts_list:
+        d = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+        vals = sorted(x[d] for x in per_ex if d in x)
+        if vals:
+            m = len(vals) // 2
+            apr = vals[m] if len(vals) % 2 else (vals[m - 1] + vals[m]) / 2
+            series.append(apr / 365.0); apr_list.append(apr)
+        else:
+            series.append(None); apr_list.append(None)
+    have = sum(1 for v in series if v is not None)
+    return series, f"{have}/{len(series)} 天有真实费率（{len(per_ex)} 家取中位数）", apr_list
 
 
 LP_DUAL_CACHE = {}
@@ -645,10 +844,9 @@ def _lp_mechanism_dual(row, notional, half_width, funding_apr, fee_mult):
     另加"A 涨 B 跌"（比价大幅变化，是强相关币对最危险的情形）。"""
     network, address = row["network"], row["address"]
     key = (network, address); now = time.time()
-    c = LP_DUAL_CACHE.get(key)
-    if not c or now - c["at"] > LP_CASE_TTL:
-        a, b, note = lp.fetch_daily_dual(network, address)
-        LP_DUAL_CACHE[key] = c = {"at": now, "a": a, "b": b, "note": note}
+    c = LP_DUAL_CACHE.get(key)          # 公网请求只读缓存；后台预取线程负责填
+    if c is None:
+        return {"ok": False, "error": "数据准备中：后台正在取这个池子的日线，几分钟后再刷新", "preparing": True}
     if not c["a"]:
         return {"ok": False, "error": c["note"]}
     A, B = c["a"], c["b"]
@@ -656,13 +854,14 @@ def _lp_mechanism_dual(row, notional, half_width, funding_apr, fee_mult):
     fee = row.get("fee_pct") or 0.05
     fund = _funding_apr_by_base()
     fa, fb = fund.get(va[0]), fund.get(va[1])
-    # 资金费率：优先用资金费率榜里这两个币的真实中位数，缺失才退回页面传入的常数
-    fa = funding_apr if fa is None else fa
+    fa = funding_apr if fa is None else fa            # 回退常数：榜里没有这个币时
     fb = funding_apr if fb is None else fb
+    sa, na_, la = _funding_series_for(va[0], [d["t"] for d in A])
+    sb, nb_, lb = _funding_series_for(va[1], [d["t"] for d in A])
     def run(days_a, days_b, hedge):
         return lp_sim.replay_dual(days_a, days_b, notional=notional, half_width=half_width, fee_pct=fee,
                                   tvl_usd=row.get("tvl"), funding_daily_a=fa / 365.0, funding_daily_b=fb / 365.0,
-                                  hedge=hedge, fee_mult=fee_mult)
+                                  hedge=hedge, fee_mult=fee_mult, funding_series_a=sa, funding_series_b=sb)
     def decomp(rows):
         last = rows[-1]
         parts = [("LP 价值变化（含币价涨跌与无常损失）", last["lp_value"] - notional), ("LP 手续费收入（估算）", last["fees"]),
@@ -695,6 +894,7 @@ def _lp_mechanism_dual(row, notional, half_width, funding_apr, fee_mult):
            "pool": {"name": row["name"], "dex": row.get("dex"), "network": network, "tvl": row.get("tvl"), "fee_pct": fee},
            "params": {"notional": notional, "half_width": half_width, "funding_apr": funding_apr, "days": len(A), "fee_mult": fee_mult,
                       "funding_apr_a": fa, "funding_apr_b": fb},
+           "funding": {"a": {"asset": va[0], "note": na_, "daily_apr": la}, "b": {"asset": va[1], "note": nb_, "daily_apr": lb}},
            "scenarios": scen, "real": {"label": "过去 30 天真实走势", **pack(A, B)}}
     vsum = sum(d["volume"] for d in A[1:])
     out["fee_apr_equiv"] = (vsum * fee_mult * (fee / 100.0) / row["tvl"] * 365.0 / max(1, len(A) - 1)) if row.get("tvl") else None
@@ -703,7 +903,7 @@ def _lp_mechanism_dual(row, notional, half_width, funding_apr, fee_mult):
     out["caveats"] = [
         "两个币各自保留真实波动形状；方向是人为设定的，只用来比较“同样的波动，方向不同，结果怎么变”",
         "手续费用池子 TVL 近似我们的流动性占比；默认 ±50% 宽区间；日线收盘价、一天只调一次对冲，不含 gas 和滑点",
-        f"资金费率用资金费率榜里这两个币的当前中位数（{va[0]} {fa*100:.1f}%、{va[1]} {fb*100:.1f}% 年化），常数；真实费率会变，甚至转负",
+        f"资金费率用过去 30 天三家交易所的真实逐日费率（取中位数）：{va[0]} {na_}；{va[1]} {nb_}",
         "“分叉”情形是强相关币对最危险的一种：比价大幅变化，LP 被动变成单一币种，对冲也要跟着变",
         "这是机制演示，不是收益预测",
     ]
@@ -717,6 +917,88 @@ _LP_BENCHMARKS = [
      "what": "手续费只够覆盖 LVR（实测手续费/LVR 比值 0.7～1.2），净收益主要来自做空永续的资金费率（83～87% 的日子为正）。回测净年化约 +6.2%（夏普 1.91，最大回撤 −2.8%），作者说自己第一版标题数字高了 3 倍，是时间窗口膨胀造成的。目前 30 天比值 0.63 低于入场门槛，作者空仓"},
     {"who": "同一项目的适用范围结论", "what": "只对强相关的币对（如 ETH/BTC）可行；单个波动币种（如 WETH/USDC 这类一边是稳定币的池子）和 LINK/ETH 这类相关性弱的对不行。所以本页展示的 WETH/USDC 只是为了讲清机制，不是推荐策略"},
 ]
+
+
+BASIS_CACHE = {}            # (ex, base) -> {"at","spot","perp","note"}
+BASIS_BASES = ("BTC", "ETH")
+
+
+def _basis_load(ex_id, base, fetch=False):
+    """读期现日线缓存。fetch=False（默认，公网请求用）：只读缓存，没有就返回 None，绝不联网。
+    fetch=True 只给后台预取线程用。"""
+    key = (ex_id, base); now = time.time(); c = BASIS_CACHE.get(key)
+    if c and now - c["at"] < HIST_TTL_S:
+        return c
+    if not fetch:
+        return c            # 过期的旧数据也先顶上；完全没有则为 None
+    spot, n1 = fd.fetch_daily_ohlcv_sync(ex_id, f"{base}/USDT", 30)
+    perp, n2 = fd.fetch_daily_ohlcv_sync(ex_id, f"{base}/USDT:USDT", 30)
+    note = "ok" if (spot and perp) else f"现货:{n1}；永续:{n2}"
+    if not (spot and perp) and c and c.get("spot") and c.get("perp"):
+        return c            # 这次刷新失败：保留上一份好的，不要用失败结果覆盖
+    BASIS_CACHE[key] = c = {"at": now, "spot": spot, "perp": perp, "note": note}
+    return c
+
+
+HIST_TTL_S = 6 * 3600
+
+
+@app.get("/api/basis")
+def api_basis(exchange: str = "okx", base: str = "BTC", notional: float = 10000.0, leverage: float = 1.0,
+              fill: str = "taker"):
+    """期现（现货多 + 永续空）日线回放：用该所真实的现货日线、永续日线，和过去 30 天真实逐日资金费率（三家中位数）。
+    fill：成交方式（taker / perp_maker / spot_maker / maker），决定开平仓费率。"""
+    if exchange not in ("okx", "gate", "bitget"):
+        return {"ok": False, "error": "exchange 只能是 okx / gate / bitget"}
+    if base not in ("BTC", "ETH"):
+        return {"ok": False, "error": f"{base} 暂时没有历史资金费率（目前只取了 BTC、ETH 三家的），回放会用常数 0，结果偏悲观，所以先不提供"}
+    c = _basis_load(exchange, base)
+    if c is None:
+        return {"ok": False, "error": "数据准备中：后台正在取这家交易所的日线，几分钟后再刷新", "preparing": True}
+    if not c["spot"] or not c["perp"]:
+        return {"ok": False, "error": c["note"]}
+    sp = {d["t"]: d for d in c["spot"]}; pp = {d["t"]: d for d in c["perp"]}
+    ts = sorted(set(sp) & set(pp))
+    if len(ts) < 14:
+        return {"ok": False, "error": f"现货与永续共同日期只有 {len(ts)} 天，不回放"}
+    spot_days = [sp[x] for x in ts]; perp_days = [pp[x] for x in ts]
+    fseries, fnote, fapr = _funding_series_for(base, ts)
+    f_spot, f_perp, mode, fellback = fd.leg_fees(exchange, fill)
+    res = basis_sim.replay_basis(spot_days, perp_days, notional=notional, funding_series=fseries,
+                                 fee_spot=f_spot, fee_perp=f_perp, leverage=leverage)
+    rows = res["rows"]; last = rows[-1]
+    return {"ok": True, "exchange": exchange, "base": base, "days": len(rows),
+            "params": {**res["params"], "fill": fill, "fill_fell_back": fellback, "fees_verified": fd.fees_of(exchange).get("verified")},
+            "funding": {"note": fnote, "daily_apr": fapr,
+                        "mean_apr": (sum(x for x in fapr if x is not None) / max(1, sum(1 for x in fapr if x is not None))) if fapr else None},
+            "series": {"net": [round(r["net"], 2) for r in rows], "spot": [round(r["spot"], 4) for r in rows],
+                       "basis": [round(r["basis"] * 100, 4) for r in rows], "funding": [round(r["funding"], 2) for r in rows]},
+            "decomp": basis_sim.decompose_basis(rows, notional),
+            "summary": {"pnl": last["pnl"], "pnl_pct": last["pnl"] / notional, "ret_on_capital": last["ret_on_capital"],
+                        "breakeven_day": basis_sim.breakeven_day(rows, notional),
+                        "apr_on_capital": last["ret_on_capital"] * 365.0 / max(1, len(rows) - 1)},
+            "caveats": [
+                "日线收盘价、一天只结算一次，不含滑点；平仓费按最后一天价格估算",
+                f"资金费率用过去 30 天三家交易所的真实逐日费率取中位数（{fnote}），不是你选的这一家自己的",
+                "占用资金 = 现货本金 + 永续保证金（按杠杆）；“占用资金回报率”除以的是这个，不是本金",
+                ("该所挂单费率没有核对，选了挂单方式也按吃单算" if fellback else f"费率取自 {exchange} 的{'已核对' if fd.fees_of(exchange).get('verified') else '未核对（通用档）'}费率"),
+                "过去 30 天的结果不代表未来；费率可能转负",
+            ]}
+
+
+def _basis_selftest():
+    import json
+    from config import DATA_DIR
+    out = []
+    for ex_id in ("okx", "bitget", "gate"):
+        for base in ("BTC", "ETH"):
+            try:
+                out.append({"ex": ex_id, "base": base, "result": api_basis(ex_id, base)})
+            except Exception as e:  # noqa: BLE001
+                out.append({"ex": ex_id, "base": base, "error": f"{type(e).__name__}: {e}"})
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    (DATA_DIR / "basis_selftest.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"[期现] 回放自检完成：{len(out)} 组，见 data/basis_selftest.json")
 
 
 @app.get("/api/lp_mechanism")
@@ -739,24 +1021,26 @@ def api_lp_mechanism(network: str, address: str, notional: float = 10000.0, half
     if len(va) != 1:
         return {"ok": False, "error": "这个池子没有可对冲的波动币，或两边是同一种资产的不同包装（价格几乎锁死，没有方向）"}
     key = (network, address)
-    now = time.time()
-    c = LP_CASE_CACHE.get(key)
-    if not c or now - c["at"] > LP_CASE_TTL:
-        days, note = lp.fetch_daily_for_sim(network, address)
-        LP_CASE_CACHE[key] = c = {"at": now, "days": days, "note": note}
+    c = LP_CASE_CACHE.get(key)          # 公网请求只读缓存；后台预取线程负责填
+    if c is None:
+        return {"ok": False, "error": "数据准备中：后台正在取这个池子的日线，几分钟后再刷新", "preparing": True}
     base = c["days"]
     if not base:
         return {"ok": False, "error": c["note"]}
     if len(base) < 14:
         return {"ok": False, "error": f"只取到 {len(base)} 天日线，太少"}
+    fseries, fnote, fapr_list = _funding_series_for(va[0], [d["t"] for d in base])
     out = {"ok": True, "pool": {"name": row["name"], "dex": row.get("dex"), "network": network,
                                 "tvl": row.get("tvl"), "fee_pct": row.get("fee_pct")},
            "params": {"notional": notional, "half_width": half_width, "funding_apr": funding_apr, "days": len(base), "fee_mult": fee_mult},
+           "funding": {"asset": va[0], "note": fnote, "daily_apr": fapr_list,
+                       "mean_apr": (sum(x for x in fapr_list if x is not None) / max(1, sum(1 for x in fapr_list if x is not None))) if fapr_list else None},
            "scenarios": {}, "real": None}
     fee = row.get("fee_pct") or 0.3
     def run(days, hedge):
         return lp_sim.replay(days, notional=notional, half_width=half_width, fee_pct=fee,
-                             tvl_usd=row.get("tvl"), funding_daily=funding_apr / 365.0, hedge=hedge, fee_mult=fee_mult)
+                             tvl_usd=row.get("tvl"), funding_daily=funding_apr / 365.0, hedge=hedge, fee_mult=fee_mult,
+                             funding_series=fseries)
     def pack(days):
         u, h = run(days, False), run(days, True)
         return {"price": [round(d["close"], 4) for d in days],
@@ -777,10 +1061,18 @@ def api_lp_mechanism(network: str, address: str, notional: float = 10000.0, half
     out["caveats"] = [
         "三种行情只改方向，波动的形状取自这个池子过去 30 天的真实日线",
         "手续费用池子 TVL 近似我们的流动性占比（没有区间内总流动性数据）；默认 ±50% 宽区间",
-        f"资金费率用常数 {funding_apr*100:.1f}% 年化（没有历史费率）；日线收盘价、一天只调一次对冲，不含 gas 和日内滑点",
+        "资金费率用过去 30 天三家交易所的真实逐日费率（取中位数）；情景行情只改价格方向，费率仍是真实日历日的；日线收盘价、一天只调一次对冲，不含 gas 和日内滑点",
         "这是机制演示，不是收益预测",
     ]
     return out
+
+
+# ---- 前端静态文件（只在 ARM 上用）：DASH_SERVE_DIST=1 且 dist 存在时，由本后端提供；必须在所有 API 路由之后挂载 ----
+if SERVE_DIST and DIST_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(DIST_DIR), html=True), name="dist")
+    print(f"[静态] 已挂载前端 dist：{DIST_DIR}（外部访问前缀 {BASE_PATH or '/'}）")
+elif SERVE_DIST:
+    print(f"[静态] 设置了 DASH_SERVE_DIST=1 但 {DIST_DIR} 不存在：请先在本机 npm run build 并把 dist 一起部署")
 
 
 if __name__ == "__main__":

@@ -401,3 +401,105 @@ async def fetch_all(exs, cache=None):
             per_ex[ex_id] = {"ok": True, "secs": round(secs, 2), "tries": tries, "n": len(res), "stale_sec": 0}
     spot_by_ex = {i: spot for i, (_, _, spot) in exs.items()}
     return rows, per_ex, spot_by_ex
+
+# ---------------- 历史资金费率（给 LP 加对冲页的回放用）----------------
+HIST_CACHE_TTL = 6 * 3600
+
+
+def fetch_funding_history_sync(ex_id, base, days=30):
+    """同步取某交易所某币过去 days 天的资金费率历史，返回 [{'t': 毫秒时间戳, 'rate': 单次费率, 'interval_h': 周期小时}]。
+    每家的周期不同（okx/gate/bitget 的 BTC、ETH 多为 8h，部分币 4h），按相邻两条的时间差推算，推不出来用 8h。
+    失败返回 (None, 说明)。注意：这里用同步 ccxt，调用方放在线程里，不要放进事件循环。"""
+    import time as _t
+    import ccxt
+    params = {"enableRateLimit": True, "timeout": 25000, "options": {"defaultType": "swap"}}
+    proxy = get("HTTPS_PROXY")
+    if proxy:
+        params["httpsProxy"] = proxy
+    ex = getattr(ccxt, ex_id)(params)
+    sym = f"{base}/USDT:USDT"
+    try:
+        ex.load_markets()
+        if sym not in ex.markets:
+            return None, f"{ex_id} 没有 {sym}"
+        since = int((_t.time() - days * 86400) * 1000)
+        out, cursor = [], since
+        for _ in range(8):                                     # 最多翻 8 页，防止死循环
+            page = ex.fetch_funding_rate_history(sym, since=cursor, limit=100)
+            if not page:
+                break
+            out.extend(page)
+            last = page[-1]["timestamp"]
+            if last is None or last <= cursor or len(page) < 5:
+                break
+            cursor = last + 1
+        if not out:
+            return None, f"{ex_id} {base} 返回空"
+        seen, rows = set(), []
+        for r in sorted(out, key=lambda x: x["timestamp"]):
+            if r["timestamp"] in seen or r.get("fundingRate") is None:
+                continue
+            seen.add(r["timestamp"]); rows.append({"t": r["timestamp"], "rate": float(r["fundingRate"])})
+        if len(rows) < 2:
+            return None, f"{ex_id} {base} 只有 {len(rows)} 条"
+        gaps = sorted((rows[i]["t"] - rows[i - 1]["t"]) / 3600000.0 for i in range(1, len(rows)))
+        h = gaps[len(gaps) // 2]
+        h = min((1, 2, 4, 8), key=lambda c: abs(c - h))        # 吸附到常见周期
+        for r in rows:
+            r["interval_h"] = h
+        return rows, "ok"
+    except Exception as e:  # noqa: BLE001
+        return None, f"{ex_id} {base}: {type(e).__name__}: {str(e)[:120]}"
+    finally:
+        try:
+            ex.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def daily_funding_apr(rows, tz_offset_h=0):
+    """把一串结算记录折成"按天"的做空年化收益：{ 'YYYY-MM-DD': 年化小数 }。
+    当天收到的资金费 = 各次费率之和（正=空头收钱）；年化 = 当天合计 × 365。
+    只有当天结算次数 ≥ 该币周期应有次数的一半才算数，避免半天数据被放大。"""
+    from datetime import datetime, timezone, timedelta
+    by = {}
+    for r in rows:
+        d = (datetime.fromtimestamp(r["t"] / 1000, tz=timezone.utc) + timedelta(hours=tz_offset_h)).strftime("%Y-%m-%d")
+        by.setdefault(d, []).append(r)
+    out = {}
+    for d, rs in by.items():
+        expected = 24.0 / rs[0]["interval_h"]
+        if len(rs) >= max(1, expected / 2):
+            out[d] = sum(x["rate"] for x in rs) * (expected / len(rs)) * 365.0
+    return out
+
+def fetch_daily_ohlcv_sync(ex_id, symbol, days=30):
+    """同步取某交易所某交易对（现货如 'BTC/USDT'，永续如 'BTC/USDT:USDT'）的日线收盘价。
+    返回 (days_list, 说明)，days_list = [{'t': 秒级时间戳（当天 UTC 0 点）, 'close': 收盘价, 'volume': 成交额}]，时间正序。"""
+    import time as _t
+    import ccxt
+    params = {"enableRateLimit": True, "timeout": 25000}
+    proxy = get("HTTPS_PROXY")
+    if proxy:
+        params["httpsProxy"] = proxy
+    ex = getattr(ccxt, ex_id)(params)
+    try:
+        ex.load_markets()
+        if symbol not in ex.markets:
+            return None, f"{ex_id} 没有 {symbol}"
+        since = int((_t.time() - (days + 2) * 86400) * 1000)
+        raw = ex.fetch_ohlcv(symbol, "1d", since=since, limit=days + 5)
+        if not raw:
+            return None, f"{ex_id} {symbol} 日线返回空"
+        out = [{"t": int(r[0] // 1000), "close": float(r[4]), "volume": float(r[5] or 0.0)} for r in raw if r[4]]
+        # 最后一根是"今天"，还没收盘，丢掉，只用已收盘的日线
+        if out and out[-1]["t"] >= int(_t.time()) // 86400 * 86400:
+            out = out[:-1]
+        return out[-days:], "ok"
+    except Exception as e:  # noqa: BLE001
+        return None, f"{ex_id} {symbol}: {type(e).__name__}: {str(e)[:120]}"
+    finally:
+        try:
+            ex.close()
+        except Exception:  # noqa: BLE001
+            pass

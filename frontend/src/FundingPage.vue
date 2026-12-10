@@ -1,4 +1,5 @@
 <script setup>
+import { apiUrl, poll } from './api.js'
 import { ref, computed, onMounted, onBeforeUnmount, h } from 'vue'
 import {
   NCard, NDataTable, NGrid, NGi, NStatistic, NTag, NSpace, NAlert, NText,
@@ -82,8 +83,8 @@ async function load() {
   try {
     const q = `?min_venues=${minVenues.value}&only_positive=${onlyPositive.value}`
     const [d, hs] = await Promise.all([
-      fetch('/api/funding' + q).then((x) => x.json()),
-      fetch('/api/funding_history?base=' + encodeURIComponent(selected.value)).then((x) => x.json()),
+      fetch(apiUrl('/api/funding') + q).then((x) => x.json()),
+      fetch(apiUrl('/api/funding_history?base=') + encodeURIComponent(selected.value)).then((x) => x.json()),
     ])
     data.value = d
     history.value = hs
@@ -93,12 +94,9 @@ async function load() {
   }
 }
 
-let timer
-onMounted(() => {
-  load()
-  timer = setInterval(load, 10000)
-})
-onBeforeUnmount(() => clearInterval(timer))
+let stopPoll
+onMounted(() => { stopPoll = poll(load, { dev: 10000, prod: 60000 }) })
+onBeforeUnmount(() => stopPoll && stopPoll())
 
 const exchanges = computed(() => (data.value ? data.value.params.exchanges : []))
 const rows = computed(() => {

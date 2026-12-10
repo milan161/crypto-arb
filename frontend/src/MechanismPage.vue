@@ -1,4 +1,5 @@
 <script setup>
+import { apiUrl } from './api.js'
 // 机制演示：同一个 LP 池子 + 永续对冲，同样的波动，只改"方向"（下跌 / 上涨 / 横盘）会怎样。
 // 不是收益预测。做法借鉴：
 //   - 对冲只补净敞口、不是每轮全量重开（Jorisss-a11/123strk）
@@ -40,7 +41,7 @@ const isCorrelated = (r) => r.vol_assets && r.vol_assets.length === 2 && r.vol_a
 
 async function loadPools() {
   try {
-    const d = await fetch('/api/lp?min_tvl=1000000').then((x) => x.json())
+    const d = await fetch(apiUrl('/api/lp?min_tvl=1000000')).then((x) => x.json())
     const ok = d.rows
       .filter((r) => !(r.flags || []).includes('tokenized_stock') && !(r.flags || []).includes('suspicious'))
       .filter((r) => r.vol_assets && r.vol_assets.length > 0)          // 稳定币对没有对冲可言
@@ -62,7 +63,7 @@ async function loadCase() {
   loading.value = true; err.value = ''
   try {
     const q = `?network=${network}&address=${address}&fee_mult=${feeMult.value}&funding_apr=${fundingApr.value}`
-    const d = await fetch('/api/lp_mechanism' + q).then((x) => x.json())
+    const d = await fetch(apiUrl('/api/lp_mechanism') + q).then((x) => x.json())
     if (!d.ok) { data.value = null; err.value = d.error } else { data.value = d }
   } catch (e) {
     err.value = '连不上后端，请确认 “crypto-arb Backend” 窗口还在运行'
@@ -102,6 +103,23 @@ const lines = computed(() => {
     items: series.map((s) => ({ ...s, d: s.arr.map((v, i) => `${i ? 'L' : 'M'}${x(i, s.arr.length).toFixed(1)},${y(v).toFixed(1)}`).join(' ') })),
     baseY: y(base), lo, hi,
   }
+})
+
+
+// 资金费率小图：这个币（双币池是两个币）过去 30 天每天的"做空年化"（三家交易所中位数）。正 = 空头收钱，负 = 空头付钱。
+const fundingCharts = computed(() => {
+  const f = data.value && data.value.funding
+  if (!f) return []
+  const items = f.a ? [f.a, f.b] : [{ asset: f.asset, note: f.note, daily_apr: f.daily_apr }]
+  return items.filter((x) => x && x.daily_apr).map((x) => {
+    const arr = x.daily_apr.map((v) => (v === null || v === undefined ? 0 : v))
+    const mx = Math.max(...arr.map((v) => Math.abs(v)), 0.01)
+    const have = x.daily_apr.filter((v) => v !== null && v !== undefined)
+    const mean = have.length ? have.reduce((a, b) => a + b, 0) / have.length : null
+    const pos = have.filter((v) => v > 0).length
+    return { asset: x.asset, note: x.note, mean, pos, n: have.length,
+             bars: arr.map((v, i) => ({ i, v, h: (Math.abs(v) / mx) * 38, up: v >= 0, none: x.daily_apr[i] === null || x.daily_apr[i] === undefined })) }
+  })
 })
 
 const maxAbs = computed(() => (decomp.value ? Math.max(...decomp.value.parts.map((p) => Math.abs(p.value)), 1) : 1))
@@ -193,6 +211,21 @@ const barStyle = (v) => ({
         </div>
       </div>
 
+      <div class="box" v-if="fundingCharts.length">
+        <div class="pt">对冲的另一半：过去 30 天，做空这个币每天收（或付）多少资金费</div>
+        <div class="fgrid">
+          <div v-for="c in fundingCharts" :key="c.asset" class="fbox">
+            <div class="fhead"><b>{{ c.asset }}</b> · 平均年化 <b :class="(c.mean ?? 0) < 0 ? 'neg' : 'pos'">{{ pct(c.mean, 2) }}</b> · 为正的天数 {{ c.pos }}/{{ c.n }}</div>
+            <svg viewBox="0 0 300 90" class="fchart">
+              <line x1="0" x2="300" y1="45" y2="45" stroke="#d9d0bd" />
+              <rect v-for="b in c.bars" :key="b.i" :x="b.i * 10 + 1" :width="8" :y="b.up ? 45 - b.h : 45" :height="Math.max(b.h, b.none ? 0 : 0.6)" :fill="b.none ? '#d9d0bd' : (b.up ? '#1d6a4f' : '#b4402f')" />
+            </svg>
+            <div class="note2">{{ c.note }}。绿柱 = 空头那天收钱，红柱 = 付钱；柱子越高，那天年化绝对值越大。</div>
+          </div>
+        </div>
+        <div class="note2">看这张图想一个问题：hedged-clmm 说“收益主要靠资金费率”，但如果这些柱子几乎一半红一半绿，<b>对冲留下的收益来自哪里？</b></div>
+      </div>
+
       <div class="box">
         <div class="pt">别人真金白银跑出来的结果，和上面的对照</div>
         <div v-for="b in data.benchmarks" :key="b.who" class="bm"><b>{{ b.who }}</b>：{{ b.what }}</div>
@@ -237,6 +270,8 @@ h1 { font-size: 30px; line-height: 1.15; margin: 0 0 6px; }
 .bb { height: 100%; border-radius: 3px; } .bv { text-align: right; font-variant-numeric: tabular-nums; }
 .note2 { font-size: 12px; color: var(--ink2); margin-top: 8px; }
 .bm { font-size: 13px; padding: 4px 0; border-bottom: 1px dashed var(--line); } .bm:last-of-type { border: 0; }
+.fgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; margin-bottom: 6px; }
+.fhead { font-size: 13px; margin-bottom: 4px; } .fchart { width: 100%; height: auto; background: #fffdf8; border-radius: 8px; border: 1px solid var(--line); }
 .cav { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--ink2); }
 @media (max-width: 1000px) { .layout { grid-template-columns: 1fr; } .cards { grid-template-columns: repeat(2, 1fr); } .head { flex-direction: column; align-items: flex-start; } .brow { grid-template-columns: 140px 1fr 60px; } }
 </style>

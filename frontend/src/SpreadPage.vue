@@ -1,4 +1,5 @@
 <script setup>
+import { apiUrl, poll } from './api.js'
 import { ref, computed, onMounted, onBeforeUnmount, h } from 'vue'
 import {
   NCard, NDataTable,
@@ -23,25 +24,22 @@ const pct = (v, d = 4) => (v === null || v === undefined ? '-' : (v * 100).toFix
 async function load() {
   try {
     const [s, r, hs] = await Promise.all([
-      fetch('/api/status').then((x) => x.json()),
-      fetch('/api/spreads').then((x) => x.json()),
-      fetch('/api/history?symbol=' + encodeURIComponent(selected.value)).then((x) => x.json()),
+      fetch(apiUrl('/api/status')).then((x) => x.json()),
+      fetch(apiUrl('/api/spreads')).then((x) => x.json()),
+      fetch(apiUrl('/api/history?symbol=') + encodeURIComponent(selected.value)).then((x) => x.json()),
     ])
     status.value = s
     rows.value = r
     history.value = hs
     error.value = ''
   } catch (e) {
-    error.value = '连不上后端（127.0.0.1:8100），请确认 “crypto-arb Backend” 窗口还在运行'
+    error.value = '连不上后端：本机运行时请确认 “crypto-arb Backend” 窗口还在运行；线上访问请稍后刷新重试'
   }
 }
 
-let timer
-onMounted(() => {
-  load()
-  timer = setInterval(load, 3000)
-})
-onBeforeUnmount(() => clearInterval(timer))
+let stopPoll
+onMounted(() => { stopPoll = poll(load, { dev: 3000, prod: 60000 }) })
+onBeforeUnmount(() => stopPoll && stopPoll())
 
 const columns = [
   { title: '交易对', key: 'symbol' },

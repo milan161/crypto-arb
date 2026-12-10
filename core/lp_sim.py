@@ -71,8 +71,9 @@ def rebalance_hedge(x_lp, short_qty, price, target_ratio=1.0, tolerance=TOLERANC
 
 # ------------------------------------------------------------------ 回放
 def replay(days, notional=10_000.0, half_width=DEFAULT_RANGE, fee_pct=0.3, tvl_usd=None,
-           funding_daily=0.0, target_ratio=1.0, hedge=True, hedge_fee=HEDGE_FEE, fee_mult=1.0):
-    """用日线回放一个 LP（可选对冲）持仓。
+           funding_daily=0.0, target_ratio=1.0, hedge=True, hedge_fee=HEDGE_FEE, fee_mult=1.0,
+           funding_series=None):
+    """用日线回放一个 LP（可选对冲）持仓。funding_series：按回放天数对齐的每日资金费率（小数/天），给了就覆盖 funding_daily。
     days: 按时间正序的 [{'t': 时间戳, 'close': 波动币美元价, 'volume': 当日池子成交额USD}, ...]
     tvl_usd: 池子规模，用来估算我们的流动性占比 = notional / tvl（近似，会高估窄区间）
     funding_daily: 每天空头收到的资金费率（小数，正=收钱）。回放没有历史费率，用常数并在页面标明。
@@ -101,7 +102,8 @@ def replay(days, notional=10_000.0, half_width=DEFAULT_RANGE, fee_pct=0.3, tvl_u
             # ② 永续：按"昨天的收盘价→今天收盘价"结算空头盈亏，并收一天资金费
             if short > 0:
                 perp_pnl += short * (days[i - 1]["close"] - p)
-                funding = short * p * funding_daily
+                fd_i = funding_series[i] if funding_series and i < len(funding_series) and funding_series[i] is not None else funding_daily
+                funding = short * p * fd_i
                 funding_total += funding
             # ③ 对冲再平衡：按今天收盘价的 LP 币数量补差额
             if hedge:
@@ -171,7 +173,7 @@ def decompose(rows, notional):
 # ------------------------------------------------------------------ 双波动币池（如 ETH/WBTC、cbBTC/WETH）
 def replay_dual(days_a, days_b, notional=10_000.0, half_width=DEFAULT_RANGE, fee_pct=0.05, tvl_usd=None,
                 funding_daily_a=0.0, funding_daily_b=0.0, target_ratio=1.0, hedge=True, hedge_fee=HEDGE_FEE,
-                fee_mult=1.0):
+                fee_mult=1.0, funding_series_a=None, funding_series_b=None):
     """池子两边都是波动币 A、B。days_a / days_b：各自的日线 [{'t','close'(该币美元价),'volume'}]，按时间正序、等长。
     池子价格 P = A美元价 / B美元价（1 个 A 值多少个 B）；V3 的区间与头寸数学都在比价空间里做。
     对冲：A、B 各开一条空头，数量各自 = 头寸里该币的数量，各自按 123strk 的"补差额"逻辑再平衡。
@@ -202,10 +204,12 @@ def replay_dual(days_a, days_b, notional=10_000.0, half_width=DEFAULT_RANGE, fee
             fees += fee_usd
             if short_a > 0:
                 perp_a += short_a * (days_a[i - 1]["close"] - A)
-                funding_a += short_a * A * funding_daily_a
+                fa_i = funding_series_a[i] if funding_series_a and i < len(funding_series_a) and funding_series_a[i] is not None else funding_daily_a
+                funding_a += short_a * A * fa_i
             if short_b > 0:
                 perp_b += short_b * (days_b[i - 1]["close"] - B)
-                funding_b += short_b * B * funding_daily_b
+                fb_i = funding_series_b[i] if funding_series_b and i < len(funding_series_b) and funding_series_b[i] is not None else funding_daily_b
+                funding_b += short_b * B * fb_i
             if hedge:
                 xa, yb = amounts_at(L, P, lo, hi)
                 new_a, _, diff_a = rebalance_hedge(xa, short_a, A, target_ratio)

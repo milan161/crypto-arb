@@ -1,20 +1,24 @@
 <script setup>
+import { apiUrl, poll } from './api.js'
 // 整站外壳：暖米色 + 深绿墨色（借鉴群友 Yield Atlas 的皮肤）、左侧竖导航、顶部"LIVE"状态
 // （借鉴 dfarm 的"页面骨架"：每页都有清楚的标题与数据是否在更新的提示）。
 // 三个页面的内部代码不动，靠 Naive UI 主题变量统一成同一套配色。
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import { NConfigProvider, NGlobalStyle } from 'naive-ui'
-import SpreadPage from './SpreadPage.vue'
+// 价差页只在本机开发时存在：线上构建（import.meta.env.DEV 为 false）整页裁掉，连代码都不进 dist
+const SpreadPage = import.meta.env.DEV ? defineAsyncComponent(() => import('./SpreadPage.vue')) : null
 import FundingPage from './FundingPage.vue'
 import LpPage from './LpPage.vue'
 import MechanismPage from './MechanismPage.vue'
+import BasisPage from './BasisPage.vue'
 
 const tab = ref('lp')
 const NAV = [
   { key: 'lp', label: 'LP 收益真相', hint: '池子手续费 − 无常损失 + 对冲' },
   { key: 'mech', label: 'LP 加对冲', hint: '同样的波动，方向不同结果怎么变' },
+  { key: 'basis', label: '期现回放', hint: '现货买 + 永续空：要拿多久才回本' },
   { key: 'funding', label: '资金费率', hint: '期现 / 跨所，扣成本后的净年化' },
-  { key: 'spread', label: '跨所价差', hint: '第一周：现货搬砖为什么不行' },
+  ...(import.meta.env.DEV ? [{ key: 'spread', label: '跨所价差', hint: '第一周：现货搬砖为什么不行（仅本机）' }] : []),
 ]
 const cur = computed(() => NAV.find((n) => n.key === tab.value))
 
@@ -40,15 +44,15 @@ const themeOverrides = {
 const pulse = ref({ ok: null, funding: null, lp: null, spread: null })
 async function loadPulse() {
   try {
-    const d = await fetch('/api/pulse').then((x) => x.json())
+    const d = await fetch(apiUrl('/api/pulse')).then((x) => x.json())
     pulse.value = { ok: true, funding: d.funding.last_at, lp: d.lp.last_at, spread: d.spread.last_at }
   } catch (e) {
     pulse.value = { ok: false, funding: null, lp: null, spread: null }
   }
 }
-let timer
-onMounted(() => { loadPulse(); timer = setInterval(loadPulse, 15000) })
-onBeforeUnmount(() => clearInterval(timer))
+let stopPoll
+onMounted(() => { stopPoll = poll(loadPulse, { dev: 15000, prod: 60000 }) })
+onBeforeUnmount(() => stopPoll && stopPoll())
 </script>
 
 <template>
@@ -69,7 +73,7 @@ onBeforeUnmount(() => clearInterval(timer))
             {{ pulse.ok === null ? '连接中…' : pulse.ok ? '后端在线' : '连不上后端' }}</div>
           <div v-if="pulse.ok" class="pl">资金费率 {{ pulse.funding || '—' }}</div>
           <div v-if="pulse.ok" class="pl">LP {{ pulse.lp || '—' }}</div>
-          <div v-if="pulse.ok" class="pl">价差 {{ pulse.spread || '—' }}</div>
+          <div v-if="pulse.ok && pulse.spread" class="pl">价差 {{ pulse.spread }}</div>
           <div class="disc">仅供学习交流，不构成投资建议。页面上的净年化都是估算。</div>
         </div>
       </nav>
@@ -80,8 +84,9 @@ onBeforeUnmount(() => clearInterval(timer))
         <div class="pane">
           <LpPage v-if="tab === 'lp'" />
           <MechanismPage v-else-if="tab === 'mech'" />
+          <BasisPage v-else-if="tab === 'basis'" />
           <FundingPage v-else-if="tab === 'funding'" />
-          <SpreadPage v-else />
+          <component :is="SpreadPage" v-else-if="SpreadPage" />
         </div>
       </main>
     </div>
