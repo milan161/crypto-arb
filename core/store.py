@@ -7,7 +7,8 @@
       2) 事后 SQL 查询 / 课堂练习；
       3) 以后执行层回放共用一份本地历史。
   - 2026-12-19 起按东哥要求停写 CSV（funding_*.csv / dashboard_*.csv），数据库是唯一落盘；旧 CSV 由 store_migrate_csv.py 导入。
-  - 自动清理：funding_snapshots 保留 90 天、verdict/xspread 保留 180 天（每天最多检查一次），避免库无限长。
+  - 自动清理：funding_snapshots 保留 30 天、verdict/xspread 保留 180 天（每天最多检查一次），避免库无限长。
+  - 2026-12-19 精简：删掉已下线的 gate/bitget 旧行（旧 CSV 仍在 data\\csv_archive\\ 作冷备份），保留期从 90 天改为 30 天。
 
 设计约定（借 LOFarb 100_1 的教训）：
   - 数据库是唯一权威；路径只在 `DB_PATH` 定义一次，统一用 config.DATA_DIR；
@@ -25,7 +26,7 @@ from config import DATA_DIR
 
 DB_PATH = DATA_DIR / "crypto_arb.db"
 SCHEMA_VERSION = 1
-FUNDING_KEEP_DAYS = 90      # 原始费率快照保留天数（10 分钟一点，约 1.5~2 GB / 90 天）
+FUNDING_KEEP_DAYS = 30      # 原始费率快照保留天数（10 分钟一轮约 22 万行/25~35MB 每天，30 天约 0.8~1 GB）
 RUN_KEEP_DAYS = 180         # 进场结论/跨所价差保留天数
 PRUNE_EVERY_SEC = 86400     # 清理检查间隔
 _INIT_LOCK = threading.Lock()
