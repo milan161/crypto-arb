@@ -1,0 +1,303 @@
+"""SQLite 持久化（只写本机 data\\crypto_arb.db，不入库）。
+
+目的（教学 + 研究）：
+  - 原来每轮资金费率只在 data\\funding_YYYYMMDD.csv，榜单点历史只留最近 120 点（重启/重写会丢）。
+  - 这里把每轮原始费率快照、进场结论、跨所价差结果追加进 SQLite（WAL 模式），方便：
+      1) 跨所价差持续性验证；
+      2) 事后 SQL 查询 / 课堂练习；
+      3) 以后执行层回放共用一份本地历史。
+  - 现有 CSV / JSON 落盘继续保留（先并行写），不改任何页面接口。
+
+设计约定（借 LOFarb 100_1 的教训）：
+  - 数据库是唯一权威；路径只在 `DB_PATH` 定义一次，统一用 config.DATA_DIR；
+  - 标准库 sqlite3，不用 ORM，表名/列名直接可读；
+  - 写入失败由调用方捕获打印，不让持久化失败拖垮页面；
+  - 新建库/已有库都要校验，不把 0 字节空库当正常库。
+"""
+import json
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+
+from config import DATA_DIR
+
+DB_PATH = DATA_DIR / "crypto_arb.db"
+SCHEMA_VERSION = 1
+_INIT_LOCK = threading.Lock()
+_READY = False
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- 每轮每所每个币的原始费率快照（对应 funding_YYYYMMDD.csv，同时多存几个字段）
+CREATE TABLE IF NOT EXISTS funding_snapshots (
+  ts             INTEGER NOT NULL,   -- 本轮时间（Unix 秒）
+  exchange       TEXT    NOT NULL,
+  base           TEXT    NOT NULL,
+  rate           REAL    NOT NULL,   -- 单次费率
+  interval_h     REAL,               -- 结算周期（小时）
+  interval_known INTEGER NOT NULL DEFAULT 0,
+  apr            REAL    NOT NULL,   -- 年化 = rate * (24/interval_h) * 365
+  is_default     INTEGER,            -- 是否交易所默认基准费率（1/0，取不到为 NULL）
+  vlm_usd        REAL,               -- 24h 成交额（该所提供时）
+  mark           REAL,
+  next_ts        INTEGER,            -- 下次结算时间（毫秒，原文）
+  PRIMARY KEY (ts, exchange, base)
+);
+CREATE INDEX IF NOT EXISTS idx_funding_base_ts ON funding_snapshots(base, ts);
+CREATE INDEX IF NOT EXISTS idx_funding_ex_ts   ON funding_snapshots(exchange, ts);
+
+-- 每轮进场结论分布（对应 verdict_dump.json 的 count）
+CREATE TABLE IF NOT EXISTS verdict_runs (
+  ts        INTEGER PRIMARY KEY,
+  at        TEXT,
+  rows      INTEGER,
+  n_do      INTEGER,
+  n_careful INTEGER,
+  n_wait    INTEGER,
+  n_no      INTEGER
+);
+
+-- 每轮非"不做"结论明细（对应 verdict_dump.json 的 items）
+CREATE TABLE IF NOT EXISTS verdict_items (
+  ts              INTEGER NOT NULL,
+  base            TEXT    NOT NULL,
+  k               TEXT    NOT NULL,   -- do / careful / wait
+  exchange        TEXT,               -- 做期现的那一家
+  net_apr         REAL,               -- 小数（页面显示再 ×100）
+  breakeven_days  REAL,
+  vlm_usd         REAL,
+  why             TEXT,
+  PRIMARY KEY (ts, base)
+);
+CREATE INDEX IF NOT EXISTS idx_verdict_base_ts ON verdict_items(base, ts);
+
+-- 跨所价差榜每轮统计（对应 xspread.json 的 stats）
+CREATE TABLE IF NOT EXISTS xspread_runs (
+  ts              INTEGER PRIMARY KEY,
+  at              TEXT,
+  both            INTEGER,
+  dropped_default INTEGER,
+  dropped_vlm     INTEGER,
+  kept            INTEGER
+);
+
+-- 跨所价差榜每轮上榜行（对应 xspread.json 的 rows）
+CREATE TABLE IF NOT EXISTS xspread_items (
+  ts            INTEGER NOT NULL,
+  base          TEXT    NOT NULL,
+  short_ex      TEXT,
+  long_ex       TEXT,
+  gross_apr     REAL,
+  net_taker     REAL,
+  net_maker     REAL,
+  breakeven_days REAL,
+  vlm_min       REAL,
+  bn_apr        REAL,
+  hl_apr        REAL,
+  bn_interval_h REAL,
+  hl_interval_h REAL,
+  PRIMARY KEY (ts, base)
+);
+CREATE INDEX IF NOT EXISTS idx_xspread_base_ts ON xspread_items(base, ts);
+"""
+
+
+def _connect():
+    conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db():
+    """建表/升级（幂等）。已有 0 字节空库直接报错，不静默当新库用。"""
+    global _READY
+    with _INIT_LOCK:
+        if _READY and DB_PATH.exists() and DB_PATH.stat().st_size > 0:
+            return DB_PATH
+        if DB_PATH.exists() and DB_PATH.stat().st_size == 0:
+            raise RuntimeError(f"数据库文件是 0 字节空库，拒绝使用：{DB_PATH}")
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        conn = _connect()
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            with conn:
+                conn.executescript(SCHEMA_SQL)
+                row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                if row is None:
+                    conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
+                else:
+                    try:
+                        ver = int(row["value"])
+                    except (TypeError, ValueError):
+                        raise RuntimeError(f"meta.schema_version 不是整数：{row['value']!r}")
+                    if ver > SCHEMA_VERSION:
+                        raise RuntimeError(f"数据库 schema 版本 {ver} 高于当前代码支持的 {SCHEMA_VERSION}，拒绝打开")
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_init_at', ?)", (str(int(time.time())),))
+        finally:
+            conn.close()
+        _READY = True
+        return DB_PATH
+
+
+@contextmanager
+def _tx():
+    init_db()
+    conn = _connect()
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def _as_optional_float(v):
+    try:
+        return None if v is None else float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_optional_int(v):
+    try:
+        return None if v is None else int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def record_funding_snapshot(ts, rows):
+    """写入一轮原始费率快照（rows 与 _save_funding_snapshot 收到的一致）。返回写入行数。"""
+    ts = int(ts)
+    vals = []
+    for r in rows or []:
+        try:
+            ex = str(r["exchange"])
+            base = str(r["base"])
+            rate = float(r["rate"])
+            apr = float(r["apr"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        vals.append((
+            ts, ex, base, rate,
+            _as_optional_float(r.get("interval_h")),
+            1 if r.get("interval_known") else 0,
+            apr,
+            None if r.get("is_default") is None else (1 if r.get("is_default") else 0),
+            _as_optional_float(r.get("vlm_usd")),
+            _as_optional_float(r.get("mark")),
+            _as_optional_int(r.get("next_ts")),
+        ))
+    if not vals:
+        return 0
+    with _tx() as conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO funding_snapshots"
+            "(ts, exchange, base, rate, interval_h, interval_known, apr, is_default, vlm_usd, mark, next_ts) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            vals,
+        )
+    return len(vals)
+
+
+def record_verdict(ts, out):
+    """写入一轮进场结论（out = _verdict_dump 的字典）。"""
+    ts = int(ts)
+    cnt = (out or {}).get("count") or {}
+    rows = [r for r in ((out or {}).get("items") or []) if r.get("base") and r.get("k") in ("do", "careful", "wait")]
+
+    def _pct_to_dec(v):
+        # verdict_dump.json 的 net 是百分数（例如 12.5 表示 12.5%），库里统一存小数（0.125）
+        f = _as_optional_float(v)
+        return None if f is None else f / 100.0
+
+    with _tx() as conn:
+        conn.execute("DELETE FROM verdict_items WHERE ts=?", (ts,))
+        conn.execute(
+            "INSERT OR REPLACE INTO verdict_runs(ts, at, rows, n_do, n_careful, n_wait, n_no) VALUES (?,?,?,?,?,?,?)",
+            (ts, str((out or {}).get("at") or ""), _as_optional_int((out or {}).get("rows")),
+             _as_optional_int(cnt.get("do")) or 0, _as_optional_int(cnt.get("careful")) or 0,
+             _as_optional_int(cnt.get("wait")) or 0, _as_optional_int(cnt.get("no")) or 0),
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO verdict_items(ts, base, k, exchange, net_apr, breakeven_days, vlm_usd, why) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            [
+                (ts, str(r["base"]), str(r["k"]), r.get("exchange") or r.get("ex"),
+                 _pct_to_dec(r.get("net")), _as_optional_float(r.get("be")),
+                 None if r.get("vlm_m") is None else _as_optional_float(r.get("vlm_m")) * 1e6,
+                 str(r.get("why") or "")[:500])
+                for r in rows
+            ],
+        )
+    return len(rows)
+
+
+def record_xspread(ts, payload):
+    """写入一轮跨所价差榜结果（payload = xspread.json 的字典）。"""
+    ts = int(ts)
+    st = (payload or {}).get("stats") or {}
+    rows = (payload or {}).get("rows") or []
+    with _tx() as conn:
+        conn.execute("DELETE FROM xspread_items WHERE ts=?", (ts,))
+        conn.execute(
+            "INSERT OR REPLACE INTO xspread_runs(ts, at, both, dropped_default, dropped_vlm, kept) VALUES (?,?,?,?,?,?)",
+            (ts, str((payload or {}).get("at") or ""), _as_optional_int(st.get("both")),
+             _as_optional_int(st.get("dropped_default")), _as_optional_int(st.get("dropped_vlm")),
+             _as_optional_int(st.get("kept")) if st.get("kept") is not None else len(rows)),
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO xspread_items"
+            "(ts, base, short_ex, long_ex, gross_apr, net_taker, net_maker, breakeven_days, vlm_min, "
+            " bn_apr, hl_apr, bn_interval_h, hl_interval_h) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (ts, str(r.get("base")), r.get("short_ex"), r.get("long_ex"),
+                 _as_optional_float(r.get("gross_apr")), _as_optional_float(r.get("net_taker")),
+                 _as_optional_float(r.get("net_maker")), _as_optional_float(r.get("breakeven_days")),
+                 _as_optional_float(r.get("vlm_min")), _as_optional_float(r.get("bn_apr")),
+                 _as_optional_float(r.get("hl_apr")), _as_optional_float(r.get("bn_interval_h")),
+                 _as_optional_float(r.get("hl_interval_h")))
+                for r in rows if r.get("base")
+            ],
+        )
+    return len(rows)
+
+
+def xspread_history(hours=24, base=None):
+    """最近 N 小时跨所价差榜每次上榜记录（按时间倒序）。给持续性验证/课堂 SQL 用。"""
+    init_db()
+    since = int(time.time() - float(hours) * 3600)
+    sql = "SELECT * FROM xspread_items WHERE ts >= ?"
+    args = [since]
+    if base:
+        sql += " AND base = ?"
+        args.append(str(base))
+    sql += " ORDER BY ts DESC, base"
+    with _tx() as conn:
+        return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+
+def summary():
+    """库状态摘要（自检/接口/课堂演示用）。"""
+    init_db()
+    with _tx() as conn:
+        def one(sql, args=()):
+            return conn.execute(sql, args).fetchone()[0]
+        return {
+            "path": str(DB_PATH),
+            "size_bytes": DB_PATH.stat().st_size if DB_PATH.exists() else 0,
+            "schema_version": SCHEMA_VERSION,
+            "funding_snapshots": one("SELECT COUNT(*) FROM funding_snapshots"),
+            "funding_last_ts": one("SELECT MAX(ts) FROM funding_snapshots"),
+            "verdict_runs": one("SELECT COUNT(*) FROM verdict_runs"),
+            "verdict_items": one("SELECT COUNT(*) FROM verdict_items"),
+            "xspread_runs": one("SELECT COUNT(*) FROM xspread_runs"),
+            "xspread_items": one("SELECT COUNT(*) FROM xspread_items"),
+        }

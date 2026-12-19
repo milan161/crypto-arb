@@ -36,6 +36,7 @@ import binance as bn  # noqa: E402
 from config import DATA_DIR  # noqa: E402   # 币安线程/自检落盘用
 import exit_sim  # noqa: E402
 from config import LOG_DIR  # noqa: E402
+import store  # noqa: E402   # 本地 SQLite 持久化（data/crypto_arb.db）
 
 PORT = int(os.getenv("DASH_BACKEND_PORT", "8105"))   # 端口在 .env 配置，避开 ARB 下其他程序；ARM 上用 8106（8105 被宽基资金跟踪占用）
 # 部署到 https://域名/crypto/ 时：DASH_BASE_PATH=/crypto。nginx 反代 location /crypto/ 时已去掉前缀（proxy_pass 末尾带 /），
@@ -61,7 +62,7 @@ FUND = {
     "history": {},        # base -> deque[{t, <ex>: apr}]
     "params": {"hold_days": fd.HOLD_DAYS, "cost_pct": round(fd.round_trip_cost() * 100, 3),
                "exchanges": fd.DISPLAY_EXCHANGES,
-               "fees": {k: {"spot_pct": round(v["spot"]*100, 4), "perp_pct": round(v["perp"]*100, 4),
+               "fees": {k: {"spot_pct": (round(v["spot"]*100, 4) if v.get("spot") is not None else None), "perp_pct": round(v["perp"]*100, 4),
                             "spot_maker_pct": (round(v["spot_maker"]*100, 4) if v.get("spot_maker") is not None else None),
                             "perp_maker_pct": (round(v["perp_maker"]*100, 4) if v.get("perp_maker") is not None else None),
                             "verified": v["verified"]} for k, v in fd.EXCHANGE_FEES.items()},
@@ -151,8 +152,12 @@ def scan_loop():
 
 
 
-def _save_funding_snapshot(rows, now):
-    """把这一轮每个币在每家的原始费率追加到 data/funding_日期.csv，方便事后分析和回测。"""
+FUNDING_DB_SNAP_EVERY_SEC = 600   # SQLite 原始费率快照每 10 分钟落一次（CSV 仍每轮写）；约 26MB/天，避免 2 分钟一轮把库撑到 ~130MB/天
+_db_snap_saved_at = [0.0]
+
+
+def _save_funding_snapshot(rows, now, ts=None):
+    """把这一轮每个币在每家的原始费率追加到 data/funding_日期.csv，方便事后分析和回测；同时按较低频率写入 SQLite。"""
     try:
         from config import DATA_DIR
         DATA_DIR.mkdir(exist_ok=True)
@@ -167,6 +172,13 @@ def _save_funding_snapshot(rows, now):
                             int(r["interval_known"]), round(r["apr"], 6)])
     except Exception as e:  # noqa: BLE001  落盘失败不能影响页面
         print(f"[资金费率] 快照写入失败：{type(e).__name__}: {e}")
+    try:
+        t = time.time()
+        if t - _db_snap_saved_at[0] >= FUNDING_DB_SNAP_EVERY_SEC:
+            store.record_funding_snapshot(int(ts) if ts is not None else int(t), rows)
+            _db_snap_saved_at[0] = t
+    except Exception as e:  # noqa: BLE001  SQLite 失败也不影响页面
+        print(f"[存储] 费率快照写入 SQLite 失败：{type(e).__name__}: {e}")
 
 
 HIST_FILE = DATA_DIR / "board_history.json"
@@ -216,7 +228,8 @@ def _stable_confirm(dq, carry_ex):
     """做期现那家以外，有没有一家交易所"在近 4 小时里多数时间"给出真实的正费率。
     返回 (n_stable, detail)；detail = {交易所: 为正占比}，窗口点数不够的交易所不进 detail（调用方按瞬时判断）。
     不数 HL、币安 USDC（口径不同，和 funding.NO_CONFIRM_EXCHANGES 一致）；币安 USDT 与 USDC 互不算第二家。
-    点里存的是各所年化；"是否默认值"在历史点里没存，所以用 funding.is_default_apr 的近似：年化落在 10.95%±2.2% 或 5.48%±1.1% 视为默认值。"""
+    点里存各所年化，并用 "_d" 记下这一点上哪几家是默认基准费率（funding.is_default_rate 当时的判定，严格版）。
+    没有 "_d" 的旧点（升级前存的）按"不是默认值"处理会多算印证，所以**遇到旧点就整个窗口不用**，退回瞬时判断。"""
     if not dq:
         return None, {}
     fam = fd.BN_FAMILY if carry_ex in fd.BN_FAMILY else (carry_ex,)
@@ -224,11 +237,13 @@ def _stable_confirm(dq, carry_ex):
     for ex in fd.DISPLAY_EXCHANGES:
         if ex in fam or ex in fd.NO_CONFIRM_EXCHANGES:
             continue
-        pts = [p[ex] for p in list(dq)[-CONFIRM_WINDOW:] if p.get(ex) is not None]
-        if len(pts) < CONFIRM_MIN_PTS:
+        win = [p for p in list(dq)[-CONFIRM_WINDOW:] if p.get(ex) is not None]
+        if len(win) < CONFIRM_MIN_PTS:
             continue
-        good = sum(1 for v in pts if v > 0 and not (abs(v - 0.1095) < 0.0024 or abs(v - 0.0548) < 0.0012))
-        detail[ex] = good / len(pts)
+        if any("_d" not in p for p in win):          # 窗口里混有旧格式的点：不冒险，交给瞬时判断
+            continue
+        good = sum(1 for p in win if p[ex] > 0 and ex not in p["_d"])
+        detail[ex] = good / len(win)
     if not detail:
         return None, {}
     return sum(1 for r in detail.values() if r >= CONFIRM_SHARE), detail
@@ -425,8 +440,9 @@ def funding_loop():
                     per_ex[ex_id] = {"ok": False, "error": "初始化中", "initializing": True, "n": 0, "tries": 0}
                 board = fd.build_board(rows, spot_by_ex)
                 now = datetime.now().strftime("%H:%M:%S")
+                round_ts = int(time.time())   # 同一轮三个落盘点（费率/结论/跨所价差）共用同一个时间戳，方便 SQL 对齐
                 # 快照只记录这一轮新取到的数据，不记录缓存的旧数据（否则会污染事后统计）
-                _save_funding_snapshot([r for r in rows if r.get("age_sec", 0) == 0], now)
+                _save_funding_snapshot([r for r in rows if r.get("age_sec", 0) == 0], now, ts=round_ts)
                 with FUND_LOCK:
                     FUND["board"] = board
                     FUND["per_ex"] = per_ex
@@ -435,8 +451,12 @@ def funding_loop():
                     for b in board:
                         dq = FUND["history"].setdefault(b["base"], deque(maxlen=FUNDING_HISTORY_LEN))
                         point = {"t": now}
+                        dflt = []
                         for ex_id, v in b["venues"].items():
                             point[ex_id] = v["apr"]
+                            if v.get("is_default"):
+                                dflt.append(ex_id)            # 这一点上哪几家是"交易所默认基准费率"（严格版印证用）
+                        point["_d"] = dflt                    # 列表键，以 _ 开头：不是交易所，走势图和窗口均值都按交易所名取，不会读到它
                         dq.append(point)
                     # 多时间窗平均年化：看"这个费率持续了多久"。参考所 = 做期现的那一家，没有就用最高费率所
                     for b in board:
@@ -464,9 +484,13 @@ def funding_loop():
                 # 一次性自检：币安数据到齐后，把期现候选的统计落盘，供核对（不改任何行为）
                 # 进场结论分布落盘（用默认参数：持有30天、先挂永续再吃现货），每轮覆盖，方便核对规则落点是否合理
                 try:
-                    _verdict_dump(board)
+                    _verdict_dump(board, ts=round_ts)
                 except Exception as e:  # noqa: BLE001
                     _bn_trace(f"结论落盘失败：{type(e).__name__}: {e}")
+                try:
+                    _xspread_dump(rows, ts=round_ts)
+                except Exception as e:  # noqa: BLE001
+                    _bn_trace(f"跨所价差落盘失败：{type(e).__name__}: {e}")
                 if bn_rows and bn_spot and not FUND.get("bn_check_done"):    # 要等币安行和现货集合都到了才做
                     FUND["bn_check_done"] = True
                     try:
@@ -484,7 +508,7 @@ def funding_loop():
 
 
 
-def _verdict_dump(board):
+def _verdict_dump(board, ts=None):
     """用后端自己的 funding.verdict_of 对每个币算结论，写 data/verdict_dump.json。
     净年化/回本用 board 里已有的 net_apr/breakeven_days（默认参数），与前端"我的参数"为默认值时一致。"""
     import collections
@@ -501,7 +525,32 @@ def _verdict_dump(board):
     items.sort(key=lambda x: (order[x["k"]], -x["net"]))
     out = {"at": datetime.now().isoformat(timespec="seconds"), "count": dict(cnt), "rows": len(board), "items": items[:60]}
     (DATA_DIR / "verdict_dump.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    store.record_verdict(int(ts) if ts is not None else int(time.time()), out)
 
+
+
+def _xspread_dump(rows, ts=None):
+    """跨所价差榜：币安 USDC 永续 × Hyperliquid。用 rows（build_board 之前的原始行）算，写 data/xspread.json。
+    成交额：币安 USDC 取 ticker24h 的 quoteVolume；HL 取 hl 快照的 vlm。都只取 USDC 本位那一侧。"""
+    # 币安 USDC 成交额：从 binance 模块的 _TICKER（symbol -> quoteVolume）里取以 USDC 结尾的，并规范化成基础币名
+    vol_bn = {}
+    for sym, v in bn._TICKER["map"].items():
+        if sym.endswith("USDC") and "_" not in sym:
+            b = sym[:-4]
+            if b.startswith("1000") and len(b) > 4:
+                b = b[4:]
+            vol_bn[b] = v
+    # HL 成交额：hl 的 snapshot 行里带 vlm_usd；这里从 rows 里的 HL 行取
+    vol_hl = {r["base"]: r.get("vlm_usd") for r in rows if r["exchange"] == fd.HL_EXCHANGE}
+    out, st = fd.build_xspread(rows_as_board(rows), vol_bn, vol_hl)
+    payload = {"at": datetime.now().isoformat(timespec="seconds"), "stats": st, "rows": out}
+    (DATA_DIR / "xspread.json").write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    store.record_xspread(int(ts) if ts is not None else int(time.time()), payload)
+
+
+def rows_as_board(rows):
+    """build_xspread 需要的是带 is_default 的原始行（rows 本身就是）。只过滤出需要的两家，避免把整个 rows 传进去。"""
+    return [r for r in rows if r["exchange"] in (fd.BN_USDC, fd.HL_EXCHANGE)]
 
 def _bn_carry_check(board, bn_spot):
     """核对币安并入后的期现候选：现货币种数、各所被选为'做期现那一家'的个数、可信度分布、币安相关的典型例子。"""
@@ -1001,6 +1050,11 @@ def _restart_watchdog():
 
 @asynccontextmanager
 async def lifespan(app):
+    try:
+        store.init_db()
+        print(f"[存储] SQLite 就绪：{store.DB_PATH}")
+    except Exception as e:  # noqa: BLE001
+        print(f"[存储] SQLite 初始化失败（页面照常，持久化暂不可用）：{type(e).__name__}: {e}")
     if ENABLE_SCAN:
         threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=binance_loop, daemon=True).start()   # 币安独立线程（慢请求不拖主循环）
@@ -1030,6 +1084,13 @@ async def _no_store(request: Request, call_next):
     return resp
 
 
+def _store_summary_safe():
+    try:
+        return store.summary()
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
 @app.get("/api/status")
 def status():
     with LOCK:
@@ -1049,6 +1110,7 @@ def status():
                 "threshold": sc.THRESHOLD,
                 "interval_sec": sc.INTERVAL_SEC,
             },
+            "store": _store_summary_safe(),
         }
 
 
