@@ -6,7 +6,8 @@
       1) 跨所价差持续性验证；
       2) 事后 SQL 查询 / 课堂练习；
       3) 以后执行层回放共用一份本地历史。
-  - 现有 CSV / JSON 落盘继续保留（先并行写），不改任何页面接口。
+  - 2026-12-19 起按东哥要求停写 CSV（funding_*.csv / dashboard_*.csv），数据库是唯一落盘；旧 CSV 由 store_migrate_csv.py 导入。
+  - 自动清理：funding_snapshots 保留 90 天、verdict/xspread 保留 180 天（每天最多检查一次），避免库无限长。
 
 设计约定（借 LOFarb 100_1 的教训）：
   - 数据库是唯一权威；路径只在 `DB_PATH` 定义一次，统一用 config.DATA_DIR；
@@ -24,8 +25,12 @@ from config import DATA_DIR
 
 DB_PATH = DATA_DIR / "crypto_arb.db"
 SCHEMA_VERSION = 1
+FUNDING_KEEP_DAYS = 90      # 原始费率快照保留天数（10 分钟一点，约 1.5~2 GB / 90 天）
+RUN_KEEP_DAYS = 180         # 进场结论/跨所价差保留天数
+PRUNE_EVERY_SEC = 86400     # 清理检查间隔
 _INIT_LOCK = threading.Lock()
 _READY = False
+_LAST_PRUNE_CHECK = [0.0]
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -173,6 +178,45 @@ def _as_optional_int(v):
         return None
 
 
+def prune_old(now=None, force=False):
+    """删除超过保留期的旧数据。每天最多真正执行一次（meta.last_prune_at）。
+    返回本次删除行数摘要；未到清理时间返回 None。"""
+    now = int(now if now is not None else time.time())
+    if not force and _LAST_PRUNE_CHECK[0] and now - int(_LAST_PRUNE_CHECK[0]) < PRUNE_EVERY_SEC:
+        return None
+    with _tx() as conn:
+        if not force:
+            row = conn.execute("SELECT value FROM meta WHERE key='last_prune_at'").fetchone()
+            try:
+                last = int(row["value"]) if row else 0
+            except (TypeError, ValueError):
+                last = 0
+            if now - last < PRUNE_EVERY_SEC:
+                _LAST_PRUNE_CHECK[0] = now
+                return None
+        f_cut = now - FUNDING_KEEP_DAYS * 86400
+        r_cut = now - RUN_KEEP_DAYS * 86400
+        n_f = conn.execute("DELETE FROM funding_snapshots WHERE ts < ?", (f_cut,)).rowcount
+        n_v = conn.execute("DELETE FROM verdict_items WHERE ts < ?", (r_cut,)).rowcount
+        n_vr = conn.execute("DELETE FROM verdict_runs WHERE ts < ?", (r_cut,)).rowcount
+        n_x = conn.execute("DELETE FROM xspread_items WHERE ts < ?", (r_cut,)).rowcount
+        n_xr = conn.execute("DELETE FROM xspread_runs WHERE ts < ?", (r_cut,)).rowcount
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('last_prune_at', ?)", (str(now),))
+        _LAST_PRUNE_CHECK[0] = now
+        return {"funding": n_f, "verdict_items": n_v, "verdict_runs": n_vr,
+                "xspread_items": n_x, "xspread_runs": n_xr}
+
+
+def _maybe_prune():
+    """每 24 小时最多清理一次；失败只打印，不影响写入。"""
+    try:
+        res = prune_old()
+        if res and any(res.values()):
+            print(f"[存储] 清理过期数据：{res}")
+    except Exception as e:  # noqa: BLE001
+        print(f"[存储] 清理过期数据失败：{type(e).__name__}: {e}")
+
+
 def record_funding_snapshot(ts, rows):
     """写入一轮原始费率快照（rows 与 _save_funding_snapshot 收到的一致）。返回写入行数。"""
     ts = int(ts)
@@ -204,6 +248,7 @@ def record_funding_snapshot(ts, rows):
             "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             vals,
         )
+    _maybe_prune()
     return len(vals)
 
 

@@ -4,7 +4,6 @@
 启动：双击程序根目录 start_dashboard.bat；或在程序根目录执行
     python src\\backend\\app.py
 """
-import csv
 import re
 import os
 import asyncio
@@ -102,76 +101,49 @@ def scan_loop():
         print("可用交易所不足两家，扫描未启动。")
         return
 
-    LOG_DIR.mkdir(exist_ok=True)
-    log_path = LOG_DIR / f"dashboard_{datetime.now():%Y%m%d}.csv"
-    new_file = not log_path.exists()
-    f = open(log_path, "a", newline="", encoding="utf-8-sig")
-    writer = csv.writer(f)
-    if new_file:
-        writer.writerow(["time", "symbol", "buy", "sell", "ask", "bid",
-                         "gross%", "fee_buy%", "fee_sell%", "slippage%", "cost%", "net%"])
-    STATE["log_path"] = str(log_path)
+    # 2026-12-19：按东哥要求停写 dashboard_*.csv（第一周的现货跨所扫描早已验证不可行，也不在导航里；
+    # 这里只保留内存里的最新一轮给 /api/spreads，不再落盘 CSV）。
+    STATE["log_path"] = ""
 
-    try:
-        while not STOP.is_set():
-            t0 = time.time()
-            now = datetime.now().strftime("%H:%M:%S")
-            rows, fails = [], 0
-            for symbol in sc.SYMBOLS:
-                quotes = sc.fetch_quotes(exs, symbol)
-                listed = [e for e, ex in exs.items() if symbol in ex.markets]
-                fails += len(set(listed) - set(quotes))
-                if len(quotes) < 2:
-                    continue
-                best = sc.evaluate(exs, symbol, quotes)[0]
-                rows.append(best)
-                writer.writerow([now, symbol, best["buy"], best["sell"], best["ask"], best["bid"]]
-                                + [round(best[k] * 100, 5) for k in
-                                   ("gross", "fee_buy", "fee_sell", "slippage", "cost", "net")])
-            f.flush()
+    while not STOP.is_set():
+        t0 = time.time()
+        now = datetime.now().strftime("%H:%M:%S")
+        rows, fails = [], 0
+        for symbol in sc.SYMBOLS:
+            quotes = sc.fetch_quotes(exs, symbol)
+            listed = [e for e, ex in exs.items() if symbol in ex.markets]
+            fails += len(set(listed) - set(quotes))
+            if len(quotes) < 2:
+                continue
+            best = sc.evaluate(exs, symbol, quotes)[0]
+            rows.append(best)
 
-            with LOCK:
-                for r in rows:
-                    s = r["symbol"]
-                    STATE["history"][s].append(
-                        {"t": now, "gross": r["gross"], "net": r["net"], "buy": r["buy"], "sell": r["sell"]})
-                    st = STATE["stats"][s]
-                    st["n"] += 1
-                    st["pos"] += 1 if r["gross"] > 0 else 0
-                    st["max_gross"] = r["gross"] if st["max_gross"] is None else max(st["max_gross"], r["gross"])
-                STATE["latest"] = rows
-                STATE["rounds"] += 1
-                STATE["fail_count"] += fails
-                STATE["last_round_at"] = now
-                STATE["round_seconds"] = round(time.time() - t0, 1)
+        with LOCK:
+            for r in rows:
+                s = r["symbol"]
+                STATE["history"][s].append(
+                    {"t": now, "gross": r["gross"], "net": r["net"], "buy": r["buy"], "sell": r["sell"]})
+                st = STATE["stats"][s]
+                st["n"] += 1
+                st["pos"] += 1 if r["gross"] > 0 else 0
+                st["max_gross"] = r["gross"] if st["max_gross"] is None else max(st["max_gross"], r["gross"])
+            STATE["latest"] = rows
+            STATE["rounds"] += 1
+            STATE["fail_count"] += fails
+            STATE["last_round_at"] = now
+            STATE["round_seconds"] = round(time.time() - t0, 1)
 
-            STOP.wait(sc.INTERVAL_SEC)
-    finally:
-        f.close()
+        STOP.wait(sc.INTERVAL_SEC)
 
 
 
 
-FUNDING_DB_SNAP_EVERY_SEC = 600   # SQLite 原始费率快照每 10 分钟落一次（CSV 仍每轮写）；约 26MB/天，避免 2 分钟一轮把库撑到 ~130MB/天
+FUNDING_DB_SNAP_EVERY_SEC = 600   # 原始费率快照每 10 分钟写一次 SQLite；约 26MB/天（不再写 CSV；2 分钟一轮全量会约 130MB/天）
 _db_snap_saved_at = [0.0]
 
 
 def _save_funding_snapshot(rows, now, ts=None):
-    """把这一轮每个币在每家的原始费率追加到 data/funding_日期.csv，方便事后分析和回测；同时按较低频率写入 SQLite。"""
-    try:
-        from config import DATA_DIR
-        DATA_DIR.mkdir(exist_ok=True)
-        path = DATA_DIR / f"funding_{datetime.now():%Y%m%d}.csv"
-        new_file = not path.exists()
-        with open(path, "a", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f)
-            if new_file:
-                w.writerow(["time", "exchange", "base", "rate", "interval_h", "interval_known", "apr"])
-            for r in rows:
-                w.writerow([now, r["exchange"], r["base"], r["rate"], r["interval_h"],
-                            int(r["interval_known"]), round(r["apr"], 6)])
-    except Exception as e:  # noqa: BLE001  落盘失败不能影响页面
-        print(f"[资金费率] 快照写入失败：{type(e).__name__}: {e}")
+    """把这一轮每个币在每家的原始费率写入 data/crypto_arb.db（SQLite；CSV 已停写）。"""
     try:
         t = time.time()
         if t - _db_snap_saved_at[0] >= FUNDING_DB_SNAP_EVERY_SEC:
@@ -313,8 +285,8 @@ def binance_hist_loop():
                 with BN_HIST_LOCK:
                     BN_HIST[base] = st
                 done += 1
-            if "缓存" not in note:
-                STOP.wait(0.4)                   # 联网取的才限速
+            if "缓存" not in note and bn.SOURCE != "vps":
+                STOP.wait(0.4)                   # 联网取的才限速；远端读本地文件不用等
         _bn_trace(f"历史一轮：候选 {len(todo)}，成功 {done}，失败 {fail} | 筛选 {_dbg}")
         STOP.wait(BN_HIST_EVERY_SEC if todo else 30)     # 榜单还没带上币安（刚启动）时，30 秒后再看，不要空等 10 分钟
 

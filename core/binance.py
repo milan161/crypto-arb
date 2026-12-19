@@ -49,8 +49,94 @@ def _raw_path(name):
     return DATA_DIR / f"binance_raw_{name}.json"
 
 
+# ---- 远端模式：读东京 VPS 采集器拉回本机的文件（默认关闭，BN_SOURCE=vps 时启用）----
+# 直连（默认）：本机直接请求币安，需要日本节点。
+# vps：本机只读 data/vps_binance/ 下的文件（由拉取程序从东京 VPS 同步过来），不需要日本节点。
+# 注意：VPS 的文件是压缩格式（premium 字段 s/r/n/m，vol 为 symbol->成交额），这里转换回直连时的原始结构，
+# 让下游 parse_snapshot / fetch_snapshot 不用改。转换逻辑只在 VPS 文件存在时才会执行。
+SOURCE = os.getenv("BN_SOURCE", "direct").strip().lower()
+VPS_DIR = DATA_DIR / "vps_binance"
+
+
+def _vps_premium_to_raw(vps_obj):
+    """VPS premium.json -> 与 /fapi/v1/premiumIndex 同结构的列表（只保留下游用到的字段）。"""
+    out = []
+    for x in (vps_obj or {}).get("premium") or []:
+        out.append({"symbol": x.get("s"), "lastFundingRate": x.get("r"),
+                    "nextFundingTime": x.get("n"), "markPrice": x.get("m")})
+    return out
+
+
+def _vps_daily_to_info(vps_obj):
+    """VPS daily.json -> 与 /fapi/v1/fundingInfo 同结构的列表。"""
+    fi = (vps_obj or {}).get("fundingInfo") or {}
+    return [{"symbol": k, "fundingIntervalHours": v} for k, v in fi.items()]
+
+
+VPS_MAX_AGE_S = 30 * 60            # premium 每 5 分钟写一次；超过 30 分钟视为过期，宁可报错也不把旧数据当实时用
+VPS_DAILY_MAX_AGE_S = 26 * 3600    # daily（结算周期）每天 04:10 才写一次，不能按 30 分钟判过期；超过约一天视为过期
+VPS_HIST_MAX_AGE_S = 30 * 3600     # hist（30 天历史费率）每天 04:40 写一次；超过 30 小时视为采集停了
+_VPS_HIST_CACHE = {"key": None, "obj": None}   # (mtime,size) -> hist.json 解析结果（4~6MB，按文件变化重载一次）
+
+
+def _vps_read(name, max_age_s=VPS_MAX_AGE_S):
+    """读 VPS 同步过来的文件。检查采集器写入的 at（Unix 秒）：超过 max_age_s 直接报错。"""
+    import json as _json
+    import time as _time
+    p = VPS_DIR / f"{name}.json"
+    if not p.exists():
+        raise RuntimeError(f"远端模式但没有 {p.name}：请先从东京 VPS 同步")
+    obj = _json.loads(p.read_text(encoding="utf-8"))
+    at = obj.get("at")
+    if not isinstance(at, (int, float)):
+        raise RuntimeError(f"{p.name} 缺少时间戳 at，无法判断新鲜度，拒绝使用")
+    age = _time.time() - float(at)
+    if age > max_age_s:
+        raise RuntimeError(f"{p.name} 已过期 {age/60:.0f} 分钟（上限 {max_age_s//60} 分钟），VPS 采集可能停了")
+    return obj
+
+
+def _vps_hist_obj():
+    """读 VPS hist.json（30 天历史费率）。文件只在更新后重载（按 mtime/size），并检查 at 新鲜度。"""
+    p = VPS_DIR / "hist.json"
+    if not p.exists():
+        raise RuntimeError(f"远端模式但没有 {p.name}：请先从东京 VPS 同步")
+    st = p.stat()
+    key = (st.st_mtime_ns, st.st_size)
+    if _VPS_HIST_CACHE.get("key") != key:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        at = obj.get("at")
+        if not isinstance(at, (int, float)):
+            raise RuntimeError(f"{p.name} 缺少时间戳 at，无法判断新鲜度，拒绝使用")
+        _VPS_HIST_CACHE.update({"key": key, "obj": obj})
+    obj = _VPS_HIST_CACHE["obj"]
+    age = time.time() - float(obj.get("at"))
+    if age > VPS_HIST_MAX_AGE_S:
+        raise RuntimeError(f"{p.name} 已过期 {age/3600:.1f} 小时（上限 {VPS_HIST_MAX_AGE_S//3600} 小时），VPS 历史采集可能停了")
+    return obj
+
+
 def _get_cached(path, name, timeout=SNAP_TIMEOUT, base=None):
-    """联网取（成功就落盘原始响应）；离线模式读落盘文件，没有就报错。"""
+    """联网取（成功就落盘原始响应）；离线模式读落盘文件，没有就报错。远端模式读 VPS 同步的文件。"""
+    if SOURCE == "vps":
+        if name == "premiumIndex":
+            return _vps_premium_to_raw(_vps_read("premium"))
+        if name == "fundingInfo":
+            return _vps_daily_to_info(_vps_read("daily", max_age_s=VPS_DAILY_MAX_AGE_S))
+        if name == "ticker24h":
+            # ticker 的成交额在 VPS premium.json 的 vol 字段里（symbol -> quoteVolume）
+            vol = (_vps_read("premium") or {}).get("vol") or {}
+            return [{"symbol": k, "quoteVolume": v} for k, v in vol.items()]
+        if name.startswith("hist_"):
+            sym = name[len("hist_"):]
+            rows = (_vps_hist_obj().get("rows") or {}).get(sym)
+            if rows is None:
+                raise RuntimeError(f"远端 hist.json 里没有 {sym} 的历史费率")
+            # 转成直连 fundingRate 响应的结构，复用下面的解析
+            return [{"fundingTime": r[0], "fundingRate": r[1]} for r in rows
+                    if isinstance(r, (list, tuple)) and len(r) >= 2]
+        # 现货列表走 daily.json 的 spot_bases（_refresh_spot 里读）；其余一律明确报错不偷偷回退直连
+        raise RuntimeError(f"远端模式不提供 {name}，不会偷偷回退到直连")
     if OFFLINE:
         p = _raw_path(name)
         if not p.exists():
@@ -184,11 +270,18 @@ def parse_spot_bases(exchange_info):
 
 
 def _refresh_spot():
+    if SOURCE == "vps":
+        daily = _vps_read("daily", max_age_s=VPS_DAILY_MAX_AGE_S)
+        bases = daily.get("spot_bases")
+        if not isinstance(bases, list) or not bases:
+            raise RuntimeError("远端模式但 VPS daily.json 没有 spot_bases（采集器需升级到含现货列表的版本）")
+        _SPOT.update({"at": time.time(), "bases": set(bases), "err": None})
+        return
     d = _get_cached("/api/v3/exchangeInfo", "spot_exchangeInfo", timeout=90, base=SPOT_BASE)
     bases = parse_spot_bases(d)
     if not bases:
         raise RuntimeError("现货 exchangeInfo 解析后 0 个币")
-    _SPOT.update({"at": time.time(), "bases": bases})
+    _SPOT.update({"at": time.time(), "bases": bases, "err": None})
 
 
 def spot_bases():
@@ -278,6 +371,9 @@ def fetch_funding_history(symbol, days=30, now_ms=None):
         except (KeyError, TypeError, ValueError):
             pass
     rows.sort(key=lambda r: r["t"])
+    if SOURCE == "vps":
+        cutoff = now_ms - int(days * 86400 * 1000)     # VPS 文件是采集时刻往前 30 天，读的时候按当前时间再裁一次，与直连口径一致
+        rows = [r for r in rows if r["t"] >= cutoff]
     if len(rows) < 6:
         return None, f"币安 {symbol} 只有 {len(rows)} 条历史"
     _HIST[symbol] = {"at": now, "rows": rows}
