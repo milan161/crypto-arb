@@ -288,10 +288,12 @@ def _hist_rows_from_funding(d):
 def fetch_hist_rows(symbol, now_ms, days=HIST_DAYS):
     """取一个合约最近 days 天历史费率。一次 limit=200（避免被 WAF 403），
     条数满一页时用最后一条 fundingTime+1 作下一页 startTime，直到不满一页（1h 币约 4 页）。"""
+    import urllib.parse
+    sym_q = urllib.parse.quote(symbol)     # 中文币名（如 币安人生USDT）必须转义，否则 urllib 抛 UnicodeEncodeError
     cur = int(now_ms - days * 86400 * 1000)
     got = {}
     for _ in range(HIST_MAX_PAGES):
-        url = FAPI + f"/fapi/v1/fundingRate?symbol={symbol}&startTime={cur}&limit={HIST_PAGE_LIMIT}"
+        url = FAPI + f"/fapi/v1/fundingRate?symbol={sym_q}&startTime={cur}&limit={HIST_PAGE_LIMIT}"
         d = http_json(url)
         if not isinstance(d, list) or not d:
             break
