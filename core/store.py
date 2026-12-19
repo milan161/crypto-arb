@@ -330,6 +330,61 @@ def xspread_history(hours=24, base=None):
         return [dict(r) for r in conn.execute(sql, args).fetchall()]
 
 
+def xspread_summary(hours=None, now=None):
+    """跨所价差持续性汇总：统计窗口内每轮榜单（xspread_runs）和每个币上榜情况（xspread_items）。
+    hours=None / 0 表示不设起始时间（库里全部历史）。返回 {rounds, first_ts, last_ts, since, now, bases{}}。"""
+    init_db()
+    now = int(now if now is not None else time.time())
+    since = 0 if not hours else int(now - float(hours) * 3600)
+    with _tx() as conn:
+        rr = conn.execute(
+            "SELECT COUNT(*) n, MIN(ts) a, MAX(ts) b FROM xspread_runs WHERE ts >= ?", (since,)
+        ).fetchone()
+        rounds = int(rr["n"] or 0)
+        first_ts, last_ts = rr["a"], rr["b"]
+        bases = {}
+        if rounds:
+            q = """
+                SELECT base, COUNT(*) rounds, MIN(ts) first_ts, MAX(ts) last_ts,
+                       AVG(net_taker) avg_net_taker, AVG(net_maker) avg_net_maker,
+                       MAX(net_taker) max_net_taker, MIN(net_taker) min_net_taker,
+                       AVG(gross_apr) avg_gross_apr,
+                       SUM(CASE WHEN net_taker > 0 THEN 1 ELSE 0 END) pos_rounds
+                FROM xspread_items WHERE ts >= ? GROUP BY base
+            """
+            for r in conn.execute(q, (since,)).fetchall():
+                d = dict(r)
+                lr = conn.execute(
+                    "SELECT * FROM xspread_items WHERE base=? AND ts >= ? ORDER BY ts DESC LIMIT 1",
+                    (d["base"], since),
+                ).fetchone()
+                if lr:
+                    d["last"] = dict(lr)
+                n = d["rounds"] or 0
+                d["appear_pct"] = (n / rounds) if rounds else 0.0
+                d["pos_share"] = ((d["pos_rounds"] or 0) / n) if n else 0.0
+                bases[d["base"]] = d
+    return {"rounds": rounds, "first_ts": first_ts, "last_ts": last_ts,
+            "since": since or (first_ts or now), "now": now, "bases": bases}
+
+
+def xspread_series(base, hours=None, now=None):
+    """某币在窗口内每一轮的跨所价差记录（按时间正序）；没上榜的轮次字段为 None（保留轮次占位）。"""
+    init_db()
+    now = int(now if now is not None else time.time())
+    since = 0 if not hours else int(now - float(hours) * 3600)
+    q = """
+        SELECT r.ts AS ts, i.base AS base, i.short_ex, i.long_ex, i.gross_apr, i.net_taker,
+               i.net_maker, i.breakeven_days, i.vlm_min, i.bn_apr, i.hl_apr,
+               i.bn_interval_h, i.hl_interval_h
+        FROM xspread_runs r
+        LEFT JOIN xspread_items i ON i.ts = r.ts AND i.base = ?
+        WHERE r.ts >= ? ORDER BY r.ts
+    """
+    with _tx() as conn:
+        return [dict(r) for r in conn.execute(q, (str(base), since)).fetchall()]
+
+
 def summary():
     """库状态摘要（自检/接口/课堂演示用）。"""
     init_db()

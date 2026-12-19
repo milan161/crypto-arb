@@ -88,6 +88,11 @@ EXCHANGE_FEES = {
     # 币安普通用户公开档位（binance.com 官方文章，2026-10）：现货吃/挂都是 0.10%；U 本位合约挂 0.02% / 吃 0.05%。
     # 不是用户账户的实际费率（BNB 抵扣、VIP 等级都会变），所以 verified=False，页面标⚠未核对。
     "binance": {"spot": 0.0010, "perp": 0.0005, "spot_maker": 0.0010, "perp_maker": 0.0002, "verified": False},
+    # Hyperliquid 永续基础档（多家来源 2026-10 一致）：吃单 0.045%、挂单 0.015%。链上永续，只有永续腿，没有现货。
+    # 基础档，未计 14 天成交量折扣与 HYPE 质押折扣，所以 verified=False。
+    "hyperliquid": {"spot": None, "perp": 0.00045, "perp_maker": 0.00015, "verified": False},
+    # 币安 USDC 永续：与 USDT 同档（公开普通档），挂 0.02% / 吃 0.05%。
+    "binance_usdc": {"perp": 0.0005, "perp_maker": 0.0002, "verified": False},
     # gate / bitget 已下线（2026-12-15），费率表不再放这里；要加回时参考通用档 FEE_SPOT_TAKER / FEE_PERP_TAKER。
 }
 
@@ -135,6 +140,20 @@ def round_trip_cost(ex_id=None, mode=None):
         return 2 * FEE_SPOT_TAKER + 2 * FEE_PERP_TAKER
     spot, perp, _, _ = leg_fees(ex_id, mode)
     return 2 * spot + 2 * perp
+
+
+def xspread_cost(ex_a, ex_b, hold_days=HOLD_DAYS, mode=None):
+    """跨所价差（两条永续腿，一空一多）的开平仓成本：4 笔永续成交，两家各开平一次。
+    没有现货腿，不调用 leg_fees 里的现货费率（HL、币安 USDC 都没有现货）。
+    mode 只影响永续腿用挂单还是吃单：'maker' 两条腿都挂；其他按吃单（保守，且挂单要等成交）。
+    返回 (总成本小数, 摊销到 hold_days 的年化小数)。"""
+    def perp(ex):
+        f = fees_of(ex)
+        if mode == "maker" and f.get("perp_maker") is not None:
+            return f["perp_maker"]
+        return f["perp"]
+    cost = 2 * perp(ex_a) + 2 * perp(ex_b)
+    return cost, cost / hold_days * 365.0
 
 
 def net_apr(apr, hold_days=HOLD_DAYS, ex_id=None, mode=None):
@@ -498,6 +517,54 @@ def verdict_of(b, net_apr, breakeven, carry_vlm_usd, spike=False, hist=None):
             why += f"；过去 {hist['days']:.0f} 天中位 {hist['med_apr']*100:.1f}%、{hist['pos_share']*100:.0f}% 的结算为正"
         return "do", why
     return "careful", "；".join(reasons)
+
+# ---------------- 跨所价差榜：币安 USDC 永续 × Hyperliquid 永续（同为 USDC 抵押） ----------------
+# 只看两条永续腿，一空一多，不涉及现货。规则（东哥 12-17 定，二者缺一不上榜）：
+#   1) 两边都不是默认基准费率（默认值是固定利息，不是供需）；
+#   2) 两边 24h 成交额都 ≥ XSPREAD_MIN_VLM_USD（薄盘口的价差吃不进去）。
+XSPREAD_MIN_VLM_USD = 1_000_000
+XSPREAD_HOLD_DAYS = HOLD_DAYS
+
+
+def build_xspread(board_rows, bn_usdc_vol, hl_vol):
+    """board_rows：build_board 之前的原始行（含 binance_usdc 与 hyperliquid）；bn_usdc_vol / hl_vol：{币名: 美元成交额}。
+    返回 (rows, stats)。rows 每行：base, short_ex, long_ex, gross_apr, net_taker, net_maker, breakeven_days, vlm_min。"""
+    by = {}
+    for r in board_rows:
+        if r["exchange"] in (BN_USDC, HL_EXCHANGE):
+            by.setdefault(r["base"], {})[r["exchange"]] = r
+    stats = {"both": 0, "dropped_default": 0, "dropped_vlm": 0, "kept": 0}
+    out = []
+    for base, d in by.items():
+        if BN_USDC not in d or HL_EXCHANGE not in d:
+            continue
+        stats["both"] += 1
+        a, h = d[BN_USDC], d[HL_EXCHANGE]
+        if a["is_default"] or h["is_default"]:
+            stats["dropped_default"] += 1
+            continue
+        va = bn_usdc_vol.get(base) or 0.0
+        vh = hl_vol.get(base) or 0.0
+        if va < XSPREAD_MIN_VLM_USD or vh < XSPREAD_MIN_VLM_USD:
+            stats["dropped_vlm"] += 1
+            continue
+        if a["apr"] >= h["apr"]:
+            short_ex, long_ex, gross = BN_USDC, HL_EXCHANGE, a["apr"] - h["apr"]
+        else:
+            short_ex, long_ex, gross = HL_EXCHANGE, BN_USDC, h["apr"] - a["apr"]
+        cost_t, _ = xspread_cost(BN_USDC, HL_EXCHANGE, XSPREAD_HOLD_DAYS, mode="taker")
+        cost_m, _ = xspread_cost(BN_USDC, HL_EXCHANGE, XSPREAD_HOLD_DAYS, mode="maker")
+        net_t = gross - cost_t / XSPREAD_HOLD_DAYS * 365.0
+        net_m = gross - cost_m / XSPREAD_HOLD_DAYS * 365.0
+        be = (cost_t / (gross / 365.0)) if gross > 0 else None
+        out.append({"base": base, "short_ex": short_ex, "long_ex": long_ex, "gross_apr": gross,
+                    "net_taker": net_t, "net_maker": net_m, "breakeven_days": be,
+                    "vlm_min": min(va, vh), "bn_apr": a["apr"], "hl_apr": h["apr"],
+                    "bn_interval_h": a["interval_h"], "hl_interval_h": h["interval_h"]})
+    out.sort(key=lambda x: -x["net_taker"])
+    stats["kept"] = len(out)
+    return out, stats
+
 
 # ---------------- 历史资金费率（给 LP 加对冲页的回放用）----------------
 HIST_CACHE_TTL = 6 * 3600

@@ -2,9 +2,9 @@
 import { apiUrl } from './api.js'
 // 机制演示：同一个 LP 池子 + 永续对冲，同样的波动，只改"方向"（下跌 / 上涨 / 横盘）会怎样。
 // 不是收益预测。做法借鉴：
-//   - 对冲只补净敞口、不是每轮全量重开（Jorisss-a11/123strk）
-//   - 任何策略先和"持币不动"比（rcywinski/homos）
-//   - 手续费水平做成可调：别人实测同类池年化远低于最近 30 天（x-pertknight/clre-rebalancing-study）
+//   - 对冲只补净敞口、不是每轮全量重开
+//   - 任何策略先和"持币不动"比
+//   - 手续费水平做成可调：别人实测同类池年化远低于最近 30 天
 import { ref, computed, onMounted, watch } from 'vue'
 
 const pools = ref([])
@@ -33,7 +33,7 @@ const pct = (v, d = 1) => (v === null || v === undefined ? '—' : (v * 100).toF
 const usd = (v) => (v === null || v === undefined ? '—' : (v >= 0 ? '+' : '−') + Math.abs(v).toLocaleString('en-US', { maximumFractionDigits: 0 }))
 const usd0 = (v) => (v === null || v === undefined ? '—' : '$' + v.toLocaleString('en-US', { maximumFractionDigits: 0 }))
 
-// 强相关币对：两边都是"需要对冲的波动币"，且都是大币（据 hedged-clmm，这类才有可能做成；一边是稳定币的池子不行）
+// 强相关币对：两边都是"需要对冲的波动币"，且都是大币（公开回测显示这类才有可能做成；一边是稳定币的池子不行）
 const DUAL_READY = true      // 双波动币对冲（replay_dual）已实现并验算
 const BIG = new Set(['ETH', 'BTC'])
 // 两边必须是不同的资产（ETH 对 BTC）；同一资产的不同包装（wstETH/WETH、cbBTC/WBTC）价格几乎锁死，没有"方向"，不算
@@ -135,7 +135,7 @@ const barStyle = (v) => ({
   <div class="mech">
     <div class="head">
       <div>
-        <h1 class="serif">LP 加对冲，<br />钱从哪来、亏在哪？</h1>
+        <h1 class="serif">LP 加对冲，钱从哪来、亏在哪？</h1>
         <div class="sub">
           同一个池子、同样的波动，<b>只改变方向</b>。看对冲怎样把结果拉到一条几乎水平的线上，也看它<b>在上涨行情里会少赚多少</b>。
           这是<b>机制演示，不是收益预测</b>：方向是人为设定的。
@@ -143,8 +143,8 @@ const barStyle = (v) => ({
       </div>
       <div class="honest">
         ⚠ 最近 30 天遇到一轮大跌，成交量偏高。手续费默认已<b>按 0.25 倍折算</b>（更接近平时），想看原始的 30 天数据可以选“1 倍”。<br />
-        <template v-if="data && data.dual">⚠ 这是 ETH/BTC 这类强相关币对，也是 hedged-clmm 作者认为<b>唯一有可能</b>的类型；但他的回测里手续费只够覆盖 LVR，收益主要靠资金费率，且资金费率会转负。</template>
-        <template v-else>⚠ 这里的“一边是稳定币”的池子只为讲清机制。据 hedged-clmm 作者的回测，<b>这类池子加对冲并不可行</b>，只有 ETH/BTC 这样强相关的币对才有可能（下面有他的原话摘要）。</template>
+        <template v-if="data && data.dual">⚠ 这是 ETH/BTC 这类强相关币对，公开回测认为它是<b>唯一有可能</b>的类型；但回测里手续费只够覆盖 LVR，收益主要靠资金费率，且资金费率会转负。</template>
+        <template v-else>⚠ 这里的“一边是稳定币”的池子只为讲清机制。公开回测显示，<b>这类池子加对冲并不可行</b>，只有 ETH/BTC 这样强相关的币对才有可能（下面有结果摘要）。</template>
       </div>
     </div>
 
@@ -223,7 +223,7 @@ const barStyle = (v) => ({
             <div class="note2">{{ c.note }}。绿柱 = 空头那天收钱，红柱 = 付钱；柱子越高，那天年化绝对值越大。</div>
           </div>
         </div>
-        <div class="note2">看这张图想一个问题：hedged-clmm 说“收益主要靠资金费率”，但如果这些柱子几乎一半红一半绿，<b>对冲留下的收益来自哪里？</b></div>
+        <div class="note2">看这张图想一个问题：有的回测说“收益主要靠资金费率”，但如果这些柱子几乎一半红一半绿，<b>对冲留下的收益来自哪里？</b></div>
       </div>
 
       <div class="box">
@@ -245,10 +245,11 @@ const barStyle = (v) => ({
 <style scoped>
 .mech { --paper: #f8f4eb; --ink: #14301f; --ink2: #4c6354; --line: #d9d0bd; --green: #1d6a4f; --lime: #b7e35a; --amber: #c9791f; --red: #b4402f; color: var(--ink); font-size: 14px; line-height: 1.5; padding: 8px 0 30px; }
 .serif { font-family: 'Noto Serif SC', 'Songti SC', Georgia, serif; }
-.head { display: flex; justify-content: space-between; gap: 30px; align-items: flex-end; margin-bottom: 14px; }
-h1 { font-size: 30px; line-height: 1.15; margin: 0 0 6px; }
-.sub { color: var(--ink2); max-width: 620px; }
-.honest { border-left: 3px solid var(--amber); padding: 4px 12px; font-size: 12px; color: var(--ink2); max-width: 330px; background: #fff8ea; }
+.head { display: flex; justify-content: space-between; gap: 24px; align-items: flex-start; margin-bottom: 14px; }
+.head > div:first-child { flex: 1 1 auto; min-width: 0; }
+h1 { font-size: 30px; line-height: 1.15; margin: 0 0 6px; white-space: nowrap; }
+.sub { color: var(--ink2); max-width: none; }
+.honest { flex: 0 0 340px; border-left: 3px solid var(--amber); padding: 4px 12px; font-size: 12px; color: var(--ink2); max-width: 340px; background: #fff8ea; }
 .err { background: #fff8ea; border: 1px solid #ecd9a8; color: #7a5a14; padding: 10px 14px; border-radius: 10px; margin: 10px 0; }
 .box { background: var(--paper); border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px; margin-bottom: 14px; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -273,5 +274,5 @@ h1 { font-size: 30px; line-height: 1.15; margin: 0 0 6px; }
 .fgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; margin-bottom: 6px; }
 .fhead { font-size: 13px; margin-bottom: 4px; } .fchart { width: 100%; height: auto; background: #fffdf8; border-radius: 8px; border: 1px solid var(--line); }
 .cav { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--ink2); }
-@media (max-width: 1000px) { .layout { grid-template-columns: 1fr; } .cards { grid-template-columns: repeat(2, 1fr); } .head { flex-direction: column; align-items: flex-start; } .brow { grid-template-columns: 140px 1fr 60px; } }
+@media (max-width: 1000px) { .layout { grid-template-columns: 1fr; } .cards { grid-template-columns: repeat(2, 1fr); } .head { flex-direction: column; align-items: flex-start; } h1 { white-space: normal; } .honest { flex: none; max-width: none; } .brow { grid-template-columns: 140px 1fr 60px; } }
 </style>

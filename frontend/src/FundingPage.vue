@@ -98,6 +98,8 @@ const verdictOf = (b) => {
   if (k === 'do') return { k, why: `回本 ${Math.round(be)} 天，有第二家印证` + (vlm === null || vlm === undefined ? '，成交额未知（该所不提供）' : '，成交额够') + (hs ? `；过去 ${Math.round(hs.days)} 天中位 ${(hs.med_apr * 100).toFixed(1)}%、${Math.round(hs.pos_share * 100)}% 的结算为正` : '') }
   return { k, why: why.join('；') }
 }
+const tableH = ref(Math.max(420, (typeof window !== 'undefined' ? window.innerHeight : 900) - 340))
+const onResize = () => { tableH.value = Math.max(420, window.innerHeight - 340) }
 const onlyMajor = ref(true)       // 默认只看主流币，避免一打开就是几百个小币
 const onlyDoable = ref(false)     // 只看"能做期现"的
 const hlMinVlm = ref(1_000_000)   // Hyperliquid 日成交额门槛（美元）。只作用于"有 HL 数据"的币；0 = 不过滤
@@ -155,8 +157,8 @@ async function load() {
 }
 
 let stopPoll
-onMounted(() => { stopPoll = poll(load, { dev: 10000, prod: 60000 }) })
-onBeforeUnmount(() => stopPoll && stopPoll())
+onMounted(() => { stopPoll = poll(load, { dev: 10000, prod: 60000 }); window.addEventListener('resize', onResize) })
+onBeforeUnmount(() => { stopPoll && stopPoll(); window.removeEventListener('resize', onResize) })
 
 const exchanges = computed(() => (data.value ? data.value.params.exchanges : []))
 const rows = computed(() => {
@@ -308,7 +310,7 @@ const chartOption = computed(() => ({
 }))
 
 const stat = computed(() => {
-  if (!data.value) return { n: '-', pos: '-', best: '-' }
+  if (!data.value) return { n: '-', pos: '-', posNote: '', best: '-' }
   const b = data.value.board
   const withNet = b.filter((x) => netOf(x) !== null)
   const trusted = withNet.filter(carryTrusted)
@@ -319,7 +321,8 @@ const stat = computed(() => {
   for (const x of b) { const k = verdictOf(x).k; if (k in cnt) cnt[k]++ }
   return {
     n: b.length,
-    pos: `可做 ${cnt.do} · 小心 ${cnt.careful} · 先等 ${cnt.wait}（净年化为正且可信 ${pos.length}/${trusted.length}，另有 ${doubtful} 个可疑）`,
+    pos: `可做 ${cnt.do} · 小心 ${cnt.careful} · 先等 ${cnt.wait}`,
+    posNote: `净年化为正且可信 ${pos.length}/${trusted.length}，另有 ${doubtful} 个可疑，不计入`,
     best: best ? best.base + ' ' + apr(netOf(best)) : '-',
   }
 })
@@ -378,7 +381,7 @@ const stat = computed(() => {
 
     <n-grid :cols="4" :x-gap="12" style="margin-bottom: 16px">
       <n-gi><n-card><n-statistic label="币种数" :value="stat.n" /></n-card></n-gi>
-      <n-gi><n-card><n-statistic label="进场结论（按你的参数实时算）" :value="stat.pos" /></n-card></n-gi>
+      <n-gi><n-card><n-statistic label="进场结论（按你的参数实时算）" :value="stat.pos" /><div class="statnote">{{ stat.posNote }}</div></n-card></n-gi>
       <n-gi><n-card><n-statistic label="当前净年化最高" :value="stat.best" /></n-card></n-gi>
       <n-gi><n-card><n-statistic label="已采样轮数" :value="data ? data.rounds : '-'" /></n-card></n-gi>
     </n-grid>
@@ -398,11 +401,11 @@ const stat = computed(() => {
       </template>
       <n-data-table
         :columns="columns" :data="rows" :row-key="(r) => r.base" :row-props="rowProps"
-        :max-height="520" size="small" :scroll-x="900"
+        :max-height="tableH" size="small" :scroll-x="900"
       />
       <n-text depth="3" style="font-size: 12px; display: block; margin-top: 8px">
         <b>结论列</b>：<b>可做</b> = 扣完成本后净年化为正、回本 ≤ 15 天、有第二家真实费率印证、做期现那家日成交额 ≥ 2000 万美元、不是尖峰；<b>小心</b> = 净年化为正但回本 15~30 天、或盘口偏薄、或是尖峰；<b>先等</b> = 只有一家给出真实费率，没人印证；<b>不做</b> = 净年化不为正、回本超过 30 天、费率异常、或买不到现货。鼠标放在标签上看理由。这是按<b>此刻一次采样</b>算的规则判断，不是预测，也不构成投资建议。<br/>⚠ = 该所没有返回结算周期，按 8h 估算（币安没有周期的合约不进榜，所以现在几乎看不到）。<b>币安 USDC</b> 没有现货，和 HL 一样只参与“跨所年化差”，不会被选作期现。<b>hyperliquid</b> 是链上永续、每小时结算，没有现货，所以它那一列只参与“跨所年化差”，不会被选作期现；
-        “薄”= 它的 24h 成交额低于你设的门槛。<b>尖峰</b>：当前年化超过 20%，且是近 24 小时均值的 3 倍以上（至少已有 60 个点≈2 小时才判断）。服务每天 04:00 重启，之后的前几小时窗口还没攒够，会显示“数据不足”，别当成“很稳”。<b>排序</b>：先放“能做期现且可信”的（按净年化），再放“可疑”的（标“单一来源”= 做期现的那一家以外，没有第二家 CEX 给出非默认、同为正的真实费率来印证；标“异常”= 费率年化超过 200%），最后是不能做期现的；“当前净年化最高”和“净年化为正”的统计只算可信的。okx / gate / bitget 暂时没有取成交额（要多发请求，gate 本来就容易超时），所以只有 HL 有这一列。带删除线和“默认”的数字，是交易所的固定基准费率，不计入机会；斜体变淡并带“N分前”的，是该所本轮取数失败、沿用的旧数据。数据每 2 分钟采一轮，页面每 10 秒刷新。
+        <b>划线 + “默认”</b>= 交易所的固定基准费率（每 8 小时 0.01%，年化约 10.95%），不是真实多空供需，不算机会也不算印证。<b>红色负数 + “薄”</b>= 这家做空要付钱，且 24h 成交额低于你设的门槛，这一格基本可忽略。<b>单一来源</b>= 做期现那家以外没有第二家给出真实正费率，没人印证。“薄”= 它的 24h 成交额低于你设的门槛。<b>尖峰</b>：当前年化超过 20%，且是近 24 小时均值的 3 倍以上（至少已有 60 个点≈2 小时才判断）。服务每天 04:00 重启，之后的前几小时窗口还没攒够，会显示“数据不足”，别当成“很稳”。<b>排序</b>：先放“能做期现且可信”的（按净年化），再放“可疑”的（标“单一来源”= 做期现的那一家以外，没有第二家 CEX 给出非默认、同为正的真实费率来印证；标“异常”= 费率年化超过 200%），最后是不能做期现的；“当前净年化最高”和“净年化为正”的统计只算可信的。OKX 接口不提供成交额，所以榜单里只有 Hyperliquid 有日成交额这一列。带删除线和“默认”的数字，是交易所的固定基准费率，不计入机会；斜体变淡并带“N分前”的，是该所本轮取数失败、沿用的旧数据。数据每 2 分钟采一轮，页面每 10 秒刷新。
       </n-text>
     </n-card>
 
@@ -418,7 +421,11 @@ const stat = computed(() => {
     </n-card>
 
     <n-text v-if="data" depth="3" style="display: block; margin-top: 12px; font-size: 12px">
-      最后采样 {{ data.last_at || '-' }}。bybit、binance 在当前代理节点下被地区限制（403 / 451），未纳入；Hyperliquid 取自它的公开接口（不需要账户）。
+      最后采样 {{ data.last_at || '-' }}。数据来自币安（USDT / USDC 本位，经采集器拉回本机）、Hyperliquid、OKX 的公开行情接口，不需要账户或 Key。完整说明见《使用手册》。
     </n-text>
   </div>
 </template>
+
+<style scoped>
+.statnote { margin-top: 4px; font-size: 11px; color: #6b7d70; line-height: 1.4; }
+</style>

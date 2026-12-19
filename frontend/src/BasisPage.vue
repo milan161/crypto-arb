@@ -1,7 +1,7 @@
 <script setup>
 import { apiUrl } from './api.js'
 // 期现（现货多头 + 永续空头）：过去 30 天的真实回放，以及"要持有多久才回本"。
-// 对应 Liminal xHYPE / xBTC / xETH 的结构。不是收益预测。
+// 同一家交易所现货买 + 永续空，赚资金费。不是收益预测。
 import { ref, computed, onMounted, watch } from 'vue'
 
 const exchange = ref('okx')
@@ -13,7 +13,7 @@ const data = ref(null)
 const err = ref('')
 const loading = ref(false)
 
-const EXS = [{ v: 'okx', label: 'okx（费率已核对）' }, { v: 'bitget', label: 'bitget（费率未核对）' }, { v: 'gate', label: 'gate（费率未核对）' }]
+const EXS = [{ v: 'okx', label: 'okx（费率已核对）' }]   // gate / bitget 已于 2026-12-15 下线，不再提供选择
 const BASES = ['BTC', 'ETH']      // 只有这两个币有三家交易所的历史资金费率；其他币等历史任务扩展后再加
 const FILLS = [{ v: 'taker', label: '全吃单（最保守）' }, { v: 'perp_maker', label: '先挂永续，再吃现货' }, { v: 'maker', label: '全挂单（最省）' }]
 const LEVS = [1, 2, 3]
@@ -77,7 +77,7 @@ const barStyle = (v) => ({
   <div class="bs">
     <div class="head">
       <div>
-        <h1 class="serif">期现：现货买、永续空，<br />要拿多久才回本？</h1>
+        <h1 class="serif">期现：现货买、永续空，要拿多久才回本？</h1>
         <div class="sub">
           在同一家交易所<b>买现货、开等量永续空单</b>，价格涨跌两边互相抵消，只剩<b>资金费</b>（收到或付出）。
           成本是一次性的开平仓手续费。这页用过去 30 天的<b>真实日线和真实逐日资金费率</b>回放一遍，看钱从哪来、成本吃掉多少。
@@ -161,10 +161,11 @@ const barStyle = (v) => ({
 <style scoped>
 .bs { --paper: #f8f4eb; --ink: #14301f; --ink2: #4c6354; --line: #d9d0bd; --green: #1d6a4f; --lime: #b7e35a; --amber: #c9791f; --red: #b4402f; color: var(--ink); font-size: 14px; line-height: 1.5; padding: 8px 0 30px; }
 .serif { font-family: 'Noto Serif SC', 'Songti SC', Georgia, serif; }
-.head { display: flex; justify-content: space-between; gap: 30px; align-items: flex-end; margin-bottom: 14px; }
-h1 { font-size: 30px; line-height: 1.15; margin: 0 0 6px; }
-.sub { color: var(--ink2); max-width: 640px; }
-.honest { border-left: 3px solid var(--amber); padding: 4px 12px; font-size: 12px; color: var(--ink2); max-width: 340px; background: #fff8ea; }
+.head { display: flex; justify-content: space-between; gap: 24px; align-items: flex-end; margin-bottom: 14px; }
+.head > div:first-child { flex: 1 1 auto; min-width: 0; }
+h1 { font-size: 30px; line-height: 1.15; margin: 0 0 6px; white-space: nowrap; }
+.sub { color: var(--ink2); max-width: none; }
+.honest { flex: 0 0 340px; border-left: 3px solid var(--amber); padding: 4px 12px; font-size: 12px; color: var(--ink2); max-width: 340px; background: #fff8ea; }
 .err { background: #fff8ea; border: 1px solid #ecd9a8; color: #7a5a14; padding: 10px 14px; border-radius: 10px; margin: 10px 0; }
 .box { background: var(--paper); border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px; margin-bottom: 14px; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -185,5 +186,5 @@ h1 { font-size: 30px; line-height: 1.15; margin: 0 0 6px; }
 .bb { height: 100%; border-radius: 3px; } .bv { text-align: right; font-variant-numeric: tabular-nums; }
 .note2 { font-size: 12px; color: var(--ink2); margin-top: 8px; }
 .cav { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--ink2); }
-@media (max-width: 1000px) { .layout { grid-template-columns: 1fr; } .cards { grid-template-columns: repeat(2, 1fr); } .head { flex-direction: column; align-items: flex-start; } }
+@media (max-width: 1000px) { .layout { grid-template-columns: 1fr; } .cards { grid-template-columns: repeat(2, 1fr); } .head { flex-direction: column; align-items: flex-start; } h1 { white-space: normal; } .honest { flex: none; max-width: none; } }
 </style>

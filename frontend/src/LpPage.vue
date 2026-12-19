@@ -1,7 +1,7 @@
 <script setup>
 import { apiUrl, poll } from './api.js'
-// LP 收益真相：dfarm 的信息结构（导航卡片 → 筛选 → 列表 + 右侧联动面板）
-// + Yield Atlas 的暖米色调与"数据脉搏" + 我们自己的"毛收益 vs 扣风险后"对比
+// LP 收益真相：导航卡片 → 筛选 → 列表 + 右侧联动面板
+// 暖米色调与"数据脉搏" + 我们自己的"毛收益 vs 扣风险后"对比
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 
 const data = ref(null)
@@ -129,9 +129,9 @@ const lastAt = computed(() => (data.value ? data.value.meta.last_at : null))
   <div class="lp">
     <div class="head">
       <div>
-        <h1 class="serif">LP 池，<br />扣掉风险还剩多少？<span class="live"><i></i>LIVE</span></h1>
+        <h1 class="serif">LP 池，扣掉风险还剩多少？<span class="live"><i></i>LIVE</span></h1>
         <div class="sub">
-          dfarm 一类网站展示的是池子的<b>毛手续费年化</b>。这里多算两步：扣掉无常损失的估算，再叠加用永续对冲的资金费收支，
+          有的网站展示的是池子的<b>毛手续费年化</b>。这里多算两步：扣掉无常损失的估算，再叠加用永续对冲的资金费收支，
           看<b>可能留下的部分</b>。所有“扣除”都是估算，不是你一定拿得到的收益。
         </div>
       </div>
@@ -269,12 +269,13 @@ const lastAt = computed(() => (data.value ? data.value.meta.last_at : null))
 .lp { --bg: #f1ebe0; --paper: #f8f4eb; --ink: #14301f; --ink2: #4c6354; --line: #d9d0bd; --green: #1d6a4f; --lime: #b7e35a; --amber: #c9791f; --red: #b4402f; --chip: #e7dfcc;
   color: var(--ink); padding: 8px 0 30px; font-size: 14px; line-height: 1.5; }
 .serif { font-family: 'Noto Serif SC', 'Songti SC', Georgia, serif; }
-.head { display: flex; justify-content: space-between; gap: 30px; align-items: flex-end; margin-bottom: 14px; }
-h1 { font-size: 32px; line-height: 1.15; margin: 0 0 6px; letter-spacing: 0.5px; color: var(--ink); }
+.head { display: flex; justify-content: space-between; gap: 24px; align-items: flex-end; margin-bottom: 14px; }
+.head > div:first-child { flex: 1 1 auto; min-width: 0; }
+h1 { font-size: 32px; line-height: 1.15; margin: 0 0 6px; letter-spacing: 0.5px; color: var(--ink); white-space: nowrap; }
 .live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--green); font-weight: 600; margin-left: 10px; vertical-align: middle; }
 .live i { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px #1d6a4f33; }
-.sub { color: var(--ink2); max-width: 600px; }
-.honest { border-left: 3px solid var(--amber); padding: 4px 12px; font-size: 12px; color: var(--ink2); max-width: 330px; background: #fff8ea; }
+.sub { color: var(--ink2); max-width: none; }
+.honest { flex: 0 0 340px; border-left: 3px solid var(--amber); padding: 4px 12px; font-size: 12px; color: var(--ink2); max-width: 340px; background: #fff8ea; }
 .err { background: #fff8ea; border: 1px solid #ecd9a8; color: #7a5a14; padding: 10px 14px; border-radius: 10px; margin: 10px 0; }
 .chips { display: flex; gap: 8px; margin: 12px 0 10px; align-items: center; }
 .box { background: var(--paper); border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px; margin-bottom: 14px; }
@@ -310,5 +311,5 @@ tr.sel td { background: #e6f1d3; border-color: #bfd89a; }
 .pulse { margin-top: 20px; border-top: 1px solid var(--line); padding-top: 10px; }
 .pt { font-weight: 700; font-size: 13px; margin-bottom: 4px; } .pl { font-size: 12px; color: var(--ink2); }
 .note { font-size: 12px; color: var(--ink2); margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
-@media (max-width: 1000px) { .layout { grid-template-columns: 1fr; } .cards { grid-template-columns: repeat(2, 1fr); } .head { flex-direction: column; align-items: flex-start; } }
+@media (max-width: 1000px) { .layout { grid-template-columns: 1fr; } .cards { grid-template-columns: repeat(2, 1fr); } .head { flex-direction: column; align-items: flex-start; } h1 { white-space: normal; } .honest { flex: none; max-width: none; } }
 </style>

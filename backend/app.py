@@ -775,18 +775,24 @@ def _prefetch_job():
                     c = LP_DUAL_CACHE.get(key)
                     if c and c.get("a") and now - c["at"] < LP_CASE_TTL: continue
                     a, b, note = lp.fetch_daily_dual(r["network"], r["address"])
-                    if a or not c or not c.get("a"):
+                    # 只缓存成功结果：限流(429)等临时失败不写入，保留旧的有效缓存，下一轮再重试
+                    if a:
                         LP_DUAL_CACHE[key] = {"at": now, "a": a, "b": b, "note": note}
+                    else:
+                        print(f"[预取] LP 双币 {r['name']} 取数失败：{note}")
                     n_ok += 1 if a else 0; n_fail += 0 if a else 1
                 elif len(va) == 1:
                     c = LP_CASE_CACHE.get(key)
                     if c and c.get("days") and now - c["at"] < LP_CASE_TTL: continue
                     days, note = lp.fetch_daily_for_sim(r["network"], r["address"])
-                    if days or not c or not c.get("days"):
+                    if days:
                         LP_CASE_CACHE[key] = {"at": now, "days": days, "note": note}
+                    else:
+                        print(f"[预取] LP {r['name']} 取数失败：{note}")
                     n_ok += 1 if days else 0; n_fail += 0 if days else 1
             except Exception as e:  # noqa: BLE001
                 n_fail += 1; print(f"[预取] LP {r['name']} 异常：{type(e).__name__}: {e}")
+        _lp_cache_save()
         _lp_progress(f"预取完成：成功 {n_ok} 失败 {n_fail}，耗时 {time.time() - t0:.0f}s；期现缓存 {len(BASIS_CACHE)} 组，LP 单币 {len(LP_CASE_CACHE)}、双币 {len(LP_DUAL_CACHE)}")
         if not LP.get("deploy_selftest_done"):
             LP["deploy_selftest_done"] = True
@@ -1027,6 +1033,10 @@ async def lifespan(app):
         print(f"[存储] SQLite 就绪：{store.DB_PATH}")
     except Exception as e:  # noqa: BLE001
         print(f"[存储] SQLite 初始化失败（页面照常，持久化暂不可用）：{type(e).__name__}: {e}")
+    try:
+        _lp_cache_load()
+    except Exception as e:  # noqa: BLE001
+        print(f"[预取] 磁盘缓存读取失败：{type(e).__name__}: {e}")
     if ENABLE_SCAN:
         threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=binance_loop, daemon=True).start()   # 币安独立线程（慢请求不拖主循环）
@@ -1127,6 +1137,72 @@ def api_funding_history(base: str = "BTC"):
         return list(FUND["history"].get(base, []))
 
 
+@app.get("/api/xspread")
+def api_xspread(hours: float = 0):
+    """跨所价差榜（币安 USDC 永续 × Hyperliquid 永续）：最新一轮 + SQLite 历史持续性。
+    hours=0 表示库内全部历史；只统计 xspread_runs/items（每轮资金费率循环落库）。"""
+    try:
+        payload = json.loads((DATA_DIR / "xspread.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        payload = {}
+    summ = store.xspread_summary(hours=hours or None)
+    bases = summ["bases"]
+    rows = []
+    for r in payload.get("rows") or []:
+        d = dict(r)
+        h = bases.get(r.get("base"))
+        if h:
+            d["hist"] = {k: h.get(k) for k in (
+                "rounds", "appear_pct", "avg_net_taker", "avg_net_maker", "max_net_taker",
+                "min_net_taker", "pos_share", "first_ts", "last_ts")}
+        else:
+            d["hist"] = None
+        rows.append(d)
+    current_bases = {r.get("base") for r in rows}
+    hist_rows = []
+    for base, h in bases.items():
+        item = {k: v for k, v in h.items() if k != "last"}
+        item["last"] = h.get("last")
+        item["in_current"] = base in current_bases
+        hist_rows.append(item)
+    hist_rows.sort(key=lambda x: (-(x.get("rounds") or 0), -(x.get("avg_net_taker") or -9)))
+    first_ts, last_ts = summ["first_ts"], summ["last_ts"]
+    span_hours = round((last_ts - first_ts) / 3600.0, 2) if first_ts and last_ts else 0.0
+    return {
+        "ok": True,
+        "at": payload.get("at"),
+        "stats": payload.get("stats") or {},
+        "params": {
+            "min_vlm_usd": fd.XSPREAD_MIN_VLM_USD,
+            "hold_days": fd.XSPREAD_HOLD_DAYS,
+            "fees": {
+                "binance_usdc": {"perp_pct": round(fd.EXCHANGE_FEES["binance_usdc"]["perp"] * 100, 4),
+                                 "perp_maker_pct": round(fd.EXCHANGE_FEES["binance_usdc"]["perp_maker"] * 100, 4),
+                                 "verified": fd.EXCHANGE_FEES["binance_usdc"]["verified"]},
+                "hyperliquid": {"perp_pct": round(fd.EXCHANGE_FEES["hyperliquid"]["perp"] * 100, 4),
+                                "perp_maker_pct": round(fd.EXCHANGE_FEES["hyperliquid"]["perp_maker"] * 100, 4),
+                                "verified": fd.EXCHANGE_FEES["hyperliquid"]["verified"]},
+            },
+        },
+        "rows": rows,
+        "history": {
+            "hours": hours or None,
+            "rounds": summ["rounds"],
+            "first_ts": first_ts,
+            "last_ts": last_ts,
+            "span_hours": span_hours,
+            "bases": hist_rows,
+        },
+    }
+
+
+@app.get("/api/xspread_history")
+def api_xspread_history(base: str = "UNI", hours: float = 24):
+    """某币跨所价差历史每一轮（按时间正序，没上榜的轮次为 None）；给页面走势图用。"""
+    pts = store.xspread_series(base.upper(), hours=hours or None)
+    return {"ok": True, "base": base.upper(), "hours": hours, "points": pts}
+
+
 @app.get("/api/lp")
 def api_lp(network: str = "", min_tvl: float = 0.0):
     """LP 收益真相：每个池子一行，毛年化 / 无常损失估算 / 对冲收支 / 净年化 / 区间放大与出界概率。"""
@@ -1187,6 +1263,38 @@ def _funding_series_for(base, day_ts_list):
 
 
 LP_DUAL_CACHE = {}
+LP_MECH_CACHE_FILE = DATA_DIR / "lp_mech_cache.json"
+
+
+def _lp_cache_save():
+    """把 LP 机制演示已取到的日线缓存写到磁盘，重启后立即能用（不用等限流窗口重新取）。"""
+    try:
+        obj = {
+            "saved_at": int(time.time()),
+            "case": {f"{k[0]}|{k[1]}": v for k, v in LP_CASE_CACHE.items() if v.get("days")},
+            "dual": {f"{k[0]}|{k[1]}": v for k, v in LP_DUAL_CACHE.items() if v.get("a")},
+        }
+        tmp = LP_MECH_CACHE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(LP_MECH_CACHE_FILE)
+    except Exception as e:  # noqa: BLE001
+        print(f"[预取] 写磁盘缓存失败：{type(e).__name__}: {e}")
+
+
+def _lp_cache_load():
+    """启动时读回 LP 机制演示日线缓存；没有或损坏就忽略，由后台预取重新填。"""
+    if not LP_MECH_CACHE_FILE.exists():
+        return
+    d = json.loads(LP_MECH_CACHE_FILE.read_text(encoding="utf-8"))
+    for k, v in (d.get("case") or {}).items():
+        net, addr = k.split("|", 1)
+        if v.get("days"):
+            LP_CASE_CACHE[(net, addr)] = v
+    for k, v in (d.get("dual") or {}).items():
+        net, addr = k.split("|", 1)
+        if v.get("a") and v.get("b"):
+            LP_DUAL_CACHE[(net, addr)] = v
+    print(f"[预取] 读回磁盘缓存：LP 单币 {len(LP_CASE_CACHE)}、双币 {len(LP_DUAL_CACHE)}")
 
 
 def _lp_mechanism_dual(row, notional, half_width, funding_apr, fee_mult):
@@ -1262,11 +1370,11 @@ def _lp_mechanism_dual(row, notional, half_width, funding_apr, fee_mult):
 
 
 _LP_BENCHMARKS = [
-    {"who": "homos（Base 链，真金白银 6092 USDC，25 天）", "what": "宽区间被动 LP 约等于持币 50/50 加手续费；22 天实盘 +0.6%；720 天回测 21 个参数组合没有一个稳定跑赢持币"},
-    {"who": "clre-rebalancing-study（ETH/USD 小时线模拟）", "what": "±5% 窄区间自动再平衡，要 111.6% 的手续费年化才能打平；ETH/USDC 0.05% 池实测平均手续费年化约 14.9%"},
-    {"who": "hedged-clmm（WETH/cbBTC 0.3% + Hyperliquid 永续对冲，作者回测 + 小规模影子运行）",
+    {"who": "一份 Base 链实盘对照（6092 USDC，25 天）", "what": "宽区间被动 LP 约等于持币 50/50 加手续费；22 天实盘 +0.6%；720 天回测 21 个参数组合没有一个稳定跑赢持币"},
+    {"who": "一份 ETH/USD 小时线模拟", "what": "±5% 窄区间自动再平衡，要 111.6% 的手续费年化才能打平；ETH/USDC 0.05% 池实测平均手续费年化约 14.9%"},
+    {"who": "一份 WETH/cbBTC 0.3% + Hyperliquid 永续对冲回测（回测 + 小规模影子运行）",
      "what": "手续费只够覆盖 LVR（实测手续费/LVR 比值 0.7～1.2），净收益主要来自做空永续的资金费率（83～87% 的日子为正）。回测净年化约 +6.2%（夏普 1.91，最大回撤 −2.8%），作者说自己第一版标题数字高了 3 倍，是时间窗口膨胀造成的。目前 30 天比值 0.63 低于入场门槛，作者空仓"},
-    {"who": "同一项目的适用范围结论", "what": "只对强相关的币对（如 ETH/BTC）可行；单个波动币种（如 WETH/USDC 这类一边是稳定币的池子）和 LINK/ETH 这类相关性弱的对不行。所以本页展示的 WETH/USDC 只是为了讲清机制，不是推荐策略"},
+    {"who": "适用范围结论", "what": "只对强相关的币对（如 ETH/BTC）可行；单个波动币种（如 WETH/USDC 这类一边是稳定币的池子）和 LINK/ETH 这类相关性弱的对不行。所以本页展示的 WETH/USDC 只是为了讲清机制，不是推荐策略"},
 ]
 
 
